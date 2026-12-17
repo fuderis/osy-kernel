@@ -112,12 +112,13 @@ Tests: `cargo test` (see [`tests/`](tests)).
 
 ## Roadmap
 
-- [x] Isolated agents over Unix sockets, parallel skills
-- [x] Five-tool orchestrator, memory step, session notes and rules
-- [x] Script guard with one rules file, interactive dialogs
-- [x] Token economy: pruning, dialog map and filter, hybrid fact search
-- [ ] File agent (`osy-files`)
-- [ ] Native web search
+- [x] Isolated agents over Unix sockets, parallel skills.
+- [x] Five-tool orchestrator, memory step, session notes and rules.
+- [x] Token economy: pruning, dialog map and filter, hybrid fact search.
+- [x] Interactive dialogs: confirm, select, prompt, secret.
+- [x] Script guard with one rules file (shell/python).
+- [ ] Workspace events: client-side file operations and commands.
+- [ ] Native web search (Obscura integration).
 
 ## Support the project
 
