@@ -1,16 +1,19 @@
+//! Skill execution. `handle_skill_query` serves `osy chat -s <skill>`; `run_skill` is the isolated
+//! model loop of one skill that works only with the tools of its own agent.
+
 use crate::{
     Manager,
+    memory::{self, Trace},
     prelude::*,
-    tools::{Builtin, Ctx},
-    user::Session,
+    user::{Session, session::SharedSession},
     utils::{self, Heal, Usage},
 };
 
 use anylm::{
-    api::{Content, Message, Messages, ToolCall},
+    api::{Content, Message, Messages},
     completions::{Chunk, Completions},
 };
-use osy_share::{Event, HandleQuery, SessionId, SessionInfo};
+use osy_share::{Event, HandleQuery, SessionId};
 use std::collections::HashMap;
 use tokio::task::JoinSet;
 
@@ -23,17 +26,17 @@ pub async fn handle_skill_query(
     let HandleQuery {
         current_path,
         message,
+        ..
     } = query.0;
 
     Response::ok().stream(move |tx| async move {
-        let result = match Session::read(sid).await {
-            Ok((session, _messages)) => {
-                let session_info = session.lock().await.info.clone();
+        let result = match Session::require(&sid) {
+            Ok(session) => {
                 let usage = Usage::new();
 
-                match handle_skill(
+                match run_skill(
                     tx.clone(),
-                    session_info,
+                    session.clone(),
                     &skill_name,
                     message.clone(),
                     current_path,
@@ -44,6 +47,7 @@ pub async fn handle_skill_query(
                 {
                     Ok(result_text) => {
                         let assistant_msg = Message::assistant(vec![result_text.clone().into()], vec![]);
+                        let request = message.extract_texts().join("\n");
                         let pair = (message, assistant_msg);
                         if let Err(e) = session
                             .lock()
@@ -55,6 +59,13 @@ pub async fn handle_skill_query(
                             Err(e)
                         } else {
                             Session::spawn_labeling(&session);
+                            Session::spawn_map_filter(&session);
+
+                            // a skill did the work: the memory step may keep something of it
+                            let trace = Trace::new();
+                            trace.skill(&skill_name, &request, &result_text, false);
+                            memory::spawn_record(session.clone(), request, result_text, trace);
+
                             utils::send_usage(&tx, &usage).await;
                             let _ = tx.send(Event::Finish.into()).await;
                             Ok(())
@@ -73,11 +84,14 @@ pub async fn handle_skill_query(
     }, 1024)
 }
 
-/// Performs agent's skill (creates the context, launches the LLM cycle, self-healing and distribution of sub-tools).
+/// Runs an agent's skill (creates the context, launches the LLM cycle, self-healing and distribution of sub-tools).
+///
+/// The skill works in the context of the `session`: its info goes to the system prompt and its
+/// owner's secrets are substituted into the arguments of the agent's tools.
 #[log()]
-pub async fn handle_skill(
+pub async fn run_skill(
     tx: Sender<Bytes>,
-    session_info: SessionInfo,
+    session: SharedSession,
     skill_name: &str,
     message: Message,
     current_path: Option<PathBuf>,
@@ -100,16 +114,17 @@ pub async fn handle_skill(
         .into());
     };
     let agent_skill_prompt = skill.prompt.trim().to_owned();
-    let skill_facts = skill.facts;
 
-    // loading agent's list of tools and combining with skill basic tools
+    // the info of a session never changes: one copy for the whole run, the lock is not held further
+    let session_info = session.lock().await.info.clone();
+
+    // loading agent's list of tools: the skill's LLM gets only the tools of its own agent
     let client = Client::ipc(&sock_path);
-    let mut tools = Manager::skill_basic_tools(skill_facts).await;
-    tools.extend(Manager::agent_tools(skill_name, &agent_name, &client).await?);
+    let tools = Manager::get_skill_tools(skill_name, &agent_name, &client).await?;
     let tools_size = utils::tools_tokens(&tools);
 
     let msg = format!(
-        "Handling `{agent_name}.{skill_name}` skill: \"{}...\"",
+        "Handling `{agent_name} agent -> {skill_name}` skill: \"{}...\"",
         message.extract_texts()[0]
             .chars()
             .take(40)
@@ -142,9 +157,7 @@ pub async fn handle_skill(
 
         msgs.add_system(system_content);
         msgs.add_system(vec![
-            "For the following request, you MUST use the provided tools and MUST NOT answer from your own knowledge. \
-             If no suitable tool is available, return an error explaining that the required tool does not exist. \
-             Never invent or assume tools that were not provided.".into()
+            "Use the provided tools; do not answer from your own knowledge. If no tool fits, return an error saying so. Never invent tools.".into()
         ]);
         msgs.add_message(message);
         msgs
@@ -190,6 +203,19 @@ pub async fn handle_skill(
                 "Step limit reached. Do not call tools anymore: report the result so far and clearly state what failed or is not done."
             };
             agent_messages.add_user(vec![notice.into()]);
+        }
+
+        // old results are not re-sent in every step: only the newest round stays verbatim
+        let pruned = utils::compact::compact(
+            &mut agent_messages.messages,
+            &utils::compact::Policy::from(&cfg.context),
+        );
+        if pruned.tokens_saved > 0 {
+            agent_messages.count_tokens();
+            info!(
+                "[Skill {skill_name}] context pruned: {} round(s) masked, ~{} tokens saved",
+                pruned.rounds_masked, pruned.tokens_saved
+            );
         }
 
         let mut tool_calls = vec![];
@@ -244,7 +270,7 @@ pub async fn handle_skill(
                     retry_count += 1;
                     total_errors += 1;
                     let err_text = err.to_string();
-                    match utils::heal(
+                    match utils::heal_strategy(
                         &err_text,
                         retry_count,
                         max_retries,
@@ -324,7 +350,7 @@ pub async fn handle_skill(
             Err(e) => {
                 retry_count += 1;
                 total_errors += 1;
-                match utils::heal(
+                match utils::heal_strategy(
                     &e.to_string(),
                     retry_count,
                     max_retries,
@@ -390,21 +416,8 @@ pub async fn handle_skill(
         let mut sub_workers = JoinSet::new();
         let mut blocked: Vec<(String, String)> = vec![];
 
-        // a question to the user gates everything else in the same step
-        let has_ask = tool_calls.iter().any(|c| c.func.name == "ask_user");
-
-        // parallel execution of sub-tool calls (handling both basic system tools and IPC tools)
+        // parallel execution of the agent's tool calls over IPC
         for tool_call in tool_calls {
-            if has_ask && tool_call.func.name != "ask_user" {
-                blocked.push((
-                    tool_call.id.clone(),
-                    "Not executed: ask_user was called in the same step. Wait for the user's answer, \
-                     then call this tool again if it is still needed."
-                        .into(),
-                ));
-                continue;
-            }
-
             // protection from endless loops: the same call with the same arguments is not executed again and again
             let key = format!("{}:{}", tool_call.func.name, tool_call.func.json_str);
             let times = seen_calls.entry(key).or_insert(0);
@@ -425,23 +438,23 @@ pub async fn handle_skill(
             let agent_name = agent_name.clone();
             let tx = tx.clone();
             let skill_name = skill_name.to_string();
-            let session_info = session_info.clone();
             let current_path = current_path.clone();
+            // the session of the call: its owner's secrets are substituted on the way to the agent
+            let session = session.clone();
 
             sub_workers.spawn(
                 async move {
                     let call_id = tool_call.id.clone();
 
-                    match run_sub_tool(
+                    match super::handle_tool(
                         client,
                         sock_path,
                         agent_name,
                         skill_name,
-                        session_info,
-                        skill_facts,
-                        current_path,
-                        tx.clone(),
                         tool_call,
+                        current_path,
+                        session,
+                        tx.clone(),
                     )
                     .await
                     {
@@ -504,51 +517,4 @@ pub async fn handle_skill(
             }
         }
     }
-}
-
-/// Executes one tool call of the skill (a built-in tool or an agent tool over IPC).
-///
-/// Errors are returned to the caller, which turns them into a tool result for the model.
-async fn run_sub_tool(
-    client: Client,
-    sock_path: String,
-    agent_name: String,
-    skill_name: String,
-    session_info: SessionInfo,
-    skill_facts: bool,
-    current_path: Option<PathBuf>,
-    tx: Sender<Bytes>,
-    tool_call: ToolCall,
-) -> Result<(String, String)> {
-    if Builtin::exists(&tool_call.func.name) {
-        let builtin = Builtin::parse(&tool_call).map_err(Error::Custom)?;
-
-        // the model may ask for a tool that was not offered to this skill (e.g. `run_script`)
-        if !builtin.access().in_skill(skill_facts) {
-            let text = format!(
-                "Tool error: the tool `{}` is not available here.",
-                tool_call.func.name
-            );
-            return Ok((tool_call.id, text));
-        }
-
-        let ctx = Ctx {
-            sid: session_info.id,
-            tx: &tx,
-            session: None,
-        };
-        let reply = builtin.run(&ctx).await;
-        return Ok((tool_call.id, reply.text));
-    }
-
-    super::handle_tool(
-        client,
-        sock_path,
-        agent_name,
-        skill_name,
-        tool_call,
-        current_path,
-        tx,
-    )
-    .await
 }

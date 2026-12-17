@@ -1,3 +1,6 @@
+//! The HTTP handlers of the kernel, one module per route group: health, users, sessions,
+//! queries (orchestrator), skills, tool calls.
+
 pub mod health;
 pub use health::*;
 

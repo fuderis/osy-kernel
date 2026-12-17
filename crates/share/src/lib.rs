@@ -13,6 +13,9 @@
 // You should have received a copy of the GNU General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
+//! `osy-share`: the DTOs and the protocol shared by the kernel, the CLI and the agents:
+//! events and dialogs, queries, session and agent metadata, skills, identifiers.
+
 pub mod macros;
 
 pub mod session_id;
@@ -27,17 +30,14 @@ pub use agent_metadata::*;
 pub mod skill;
 pub use skill::*;
 
-pub mod fact;
-pub use fact::*;
-
 pub mod prompt;
 pub use prompt::*;
 
-pub mod note;
-pub use note::*;
-
 pub mod event;
 pub use event::*;
+
+pub mod command;
+pub use command::*;
 
 pub mod query;
 pub use query::*;

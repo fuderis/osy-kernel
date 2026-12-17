@@ -1,7 +1,13 @@
+//! The orchestrator loop. `handle_user_query` (`POST /sessions/{sid}/query`) starts the recursive
+//! `handle_query`: builds the context, streams the plan, runs direct tools and skills, retries on
+//! errors, then `finish_turn` stores the pair and starts the background jobs (label, map filter,
+//! memory step).
+
 use crate::{
     manager::Manager,
+    memory::{self, Trace},
     prelude::*,
-    tools::{self, Action, Builtin, UseSkill},
+    tools::{self, UseSkill},
     user::{Session, UserState},
     utils::{self, Heal, Usage},
 };
@@ -52,6 +58,7 @@ pub async fn handle_user_query(paths: Paths<SessionId>, query: Json<HandleQuery>
                     0,
                     None,
                     Usage::new(),
+                    Trace::new(),
                 )
                 .await
             }
@@ -86,6 +93,7 @@ async fn handle_query(
     iteration: usize,
     facts_cache: Option<String>,
     usage: Usage,
+    trace: Trace,
 ) -> Result<()> {
     info!("Processing the user query (iteration {iteration})...");
 
@@ -107,7 +115,7 @@ async fn handle_query(
 
     // loop repeats the CURRENT iteration in case of an error
     'iteration_loop: loop {
-        // 1. Custom prompt, pinned & session notes, Session Dialog Map & RAG facts
+        // 1. Custom prompt, session rules & notes, Session Dialog Map & RAG facts
         let mut session_guard = session.lock().await;
         let base_system_prompt = utils::system_prompt(&session_guard.info, &cfg);
 
@@ -134,10 +142,10 @@ async fn handle_query(
                 String::new()
             }
         };
-        let global_notes_prompt = match session_guard.global_notes_prompt().await {
+        let rules_prompt = match session_guard.rules_prompt().await {
             Ok(block) => block,
             Err(e) => {
-                error!("[Notes] Failed to load global notes: {e}");
+                error!("[Rules] Failed to load session rules: {e}");
                 String::new()
             }
         };
@@ -161,12 +169,12 @@ async fn handle_query(
         let facts_prompt = facts_cache.clone().unwrap_or_default();
 
         // 2. Preparing the context. Stable parts go first (better for provider prompt caching):
-        //    1) [system] assistant prompt + skills + custom prompt + global pins + dialog map
+        //    1) [system] assistant prompt + skills + custom prompt + session rules + dialog map
         //    2) previous turn pair & steps of the current turn (WITHOUT old system blocks:
         //       they are rebuilt on every iteration, otherwise they pile up)
         //    3) [system] base prompt (OS, time) + facts
         //    4) the latest message
-        let raw_messages: Vec<Message> = messages
+        let mut raw_messages: Vec<Message> = messages
             .lock()
             .await
             .messages
@@ -175,16 +183,24 @@ async fn handle_query(
             .cloned()
             .collect();
 
+        // What the model has already used must not be paid for again: the results of older rounds
+        // become stubs (the copy only, the originals stay in `messages`), see `utils::compact`.
+        let pruned = utils::compact::compact(
+            &mut raw_messages,
+            &utils::compact::Policy::from(&cfg.context),
+        );
+        if pruned.tokens_saved > 0 {
+            info!(
+                "Context pruned: {} round(s) masked, {} message(s) dropped, ~{} tokens saved",
+                pruned.rounds_masked, pruned.messages_dropped, pruned.tokens_saved
+            );
+        }
+
         let static_prompt = cfg
             .llm
             .assist_prompt()
-            .replace("{AGENTS_LIST}", &Manager::agents_doc().await);
-        let top_system = join_blocks([
-            static_prompt,
-            user_prompt,
-            global_notes_prompt,
-            dialog_map_prompt,
-        ]);
+            .replace("{SKILLS_LIST}", &Manager::agents_doc().await);
+        let top_system = join_blocks([static_prompt, user_prompt, rules_prompt, dialog_map_prompt]);
         let tail_system = join_blocks([base_system_prompt, notes_prompt, facts_prompt]);
 
         let mut builder = Messages::new()
@@ -202,16 +218,14 @@ async fn handle_query(
 
         let messages = {
             let msgs = builder.message(message.clone());
-
             info!("Context prepared: {} messages", msgs.messages.len());
-            // warn!("{msgs:#?}"); // DEBUG Messages debugging
 
             Arc::new(Mutex::new(msgs))
         };
 
         let mut agent_tasks: Vec<UseSkill> = vec![];
-        // built-in tool calls in the order the model made them
-        let mut calls: Vec<(String, Builtin)> = vec![];
+        // direct tool calls (id, name, raw JSON arguments) in the order the model made them
+        let mut calls: Vec<(String, String, String)> = vec![];
         let mut final_text_response = str!();
 
         let mut retry_count = 0; // consecutive failures (the planning is retried in place)
@@ -232,7 +246,7 @@ async fn handle_query(
             let mut completions = Completions::try_from(provider_options.clone())?;
             let mut tools_size = 0;
             if !last_round {
-                let tools = Manager::basic_tools().await;
+                let tools = Manager::get_tools();
                 tools_size = utils::tools_tokens(&tools);
                 completions = completions.tools(tools);
             }
@@ -245,7 +259,7 @@ async fn handle_query(
                 Err(e) => {
                     retry_count += 1;
                     total_errors += 1;
-                    match utils::heal(
+                    match utils::heal_strategy(
                         &e.to_string(),
                         retry_count,
                         max_retries,
@@ -318,18 +332,14 @@ async fn handle_query(
                             }
                         }
                     }
-                    Ok(Chunk::Tool(tool_call)) => match Builtin::parse(&tool_call) {
-                        Ok(builtin) => {
-                            if let Builtin::Unknown(name) = &builtin {
-                                warn!("Unknown tool call `{name}`");
-                            }
-                            calls.push((tool_call.id, builtin));
+                    // direct tools: the arguments are parsed when the tool runs, so a bad call
+                    // (or an unknown tool) becomes a result that the model can fix
+                    Ok(Chunk::Tool(tool_call)) => {
+                        if !tools::is_direct_tool(&tool_call.func.name) {
+                            warn!("Unknown tool call `{}`", tool_call.func.name);
                         }
-                        Err(e) => {
-                            chunk_error = Some(e.into());
-                            break;
-                        }
-                    },
+                        calls.push((tool_call.id, tool_call.func.name, tool_call.func.json_str));
+                    }
                     Err(e) => {
                         chunk_error = Some(e.into());
                         break;
@@ -343,7 +353,7 @@ async fn handle_query(
             if let Some(err) = chunk_error {
                 retry_count += 1;
                 total_errors += 1;
-                match utils::heal(
+                match utils::heal_strategy(
                     &err.to_string(),
                     retry_count,
                     max_retries,
@@ -421,38 +431,27 @@ async fn handle_query(
             }
         }
 
-        // 3. Built-in tools, in the order the model called them (failures become results for the
-        // model). A question to the user gates the actions of this step: something planned together
-        // with a confirmation must not run before the answer is known.
-        let has_asks = calls
-            .iter()
-            .any(|(_, call)| matches!(call, Builtin::AskUser(_)));
-        let mut replies: Vec<tools::Reply> = vec![];
-        {
-            let ctx = tools::Ctx {
-                sid,
-                tx: &tx,
-                session: Some(&session),
+        // 3. Direct tools (`run_command`, `ask_user`, `read_history`, `web_search`), in the order the
+        // model called them (failures become results for the model). A question to the user gates
+        // the actions of this step: something planned together with a confirmation must not run
+        // before the answer is known.
+        let had_calls = !calls.is_empty();
+        let has_asks = calls.iter().any(|(_, name, _)| name == tools::dialog::NAME);
+        for (tool_call_id, name, args) in calls {
+            let text = if has_asks && tools::is_gated(&name) {
+                NOT_RUN.to_owned()
+            } else {
+                let text = tools::run_tool(&tx, sid, &name, &args, &trace).await;
+                if tx.is_closed() {
+                    return Err(Error::ConnectionClosed.into());
+                }
+                text
             };
 
-            for (tool_call_id, call) in calls {
-                let text = if has_asks && call.gated() {
-                    NOT_RUN.to_owned()
-                } else {
-                    let reply = call.run(&ctx).await;
-                    if tx.is_closed() {
-                        return Err(Error::ConnectionClosed.into());
-                    }
-                    let text = reply.text.clone();
-                    replies.push(reply);
-                    text
-                };
-
-                messages
-                    .lock()
-                    .await
-                    .push_content(Some(&tool_call_id), Content::text(text));
-            }
+            messages
+                .lock()
+                .await
+                .push_content(Some(&tool_call_id), Content::text(text));
         }
 
         if has_asks {
@@ -480,15 +479,7 @@ async fn handle_query(
 
                 workers.spawn(
                     async move {
-                        tools::handle_skill(
-                            tx,
-                            session.lock().await.info.clone(),
-                            messages,
-                            current_path,
-                            task,
-                            usage,
-                        )
-                        .await
+                        tools::handle_skill(tx, session, messages, current_path, task, usage).await
                     }
                     .log_span(Span::current()),
                 );
@@ -521,16 +512,22 @@ async fn handle_query(
             }
         }
 
+        // what the skills did goes to the trace for the memory step
+        for outcome in &skill_outcomes {
+            trace.skill(
+                &outcome.skill,
+                &outcome.query,
+                &outcome.text,
+                outcome.failed,
+            );
+        }
+
         // 5. Recursion / Control Step Dispatch.
-        // Silent tool results (a saved fact) do not need another LLM round
-        // if the model has already answered the user.
         //
         // A single successful skill whose answer may be shown as is (`finalize` != "llm") needs no
-        // follow-up round either: its text goes to the user directly (saves a full LLM call).
-        // A script, a calculation and an answer of the user are never silent: the model has to
-        // look at them (this is what a forgotten check used to cut off after `run_script`).
-        let all_silent = replies.iter().all(|reply| reply.silent);
-        let direct_answer = if skill_outcomes.len() == 1 && all_silent {
+        // follow-up round: its text goes to the user directly (saves a full LLM call).
+        // A command, a calculation or a search result is never shown as is: the model has to look at it.
+        let direct_answer = if skill_outcomes.len() == 1 && !had_calls {
             skill_outcomes
                 .pop()
                 .filter(|o| o.direct && !o.failed && !o.text.trim().is_empty())
@@ -549,10 +546,7 @@ async fn handle_query(
             final_text_response.push_str(&chunk);
         }
 
-        let needs_followup = direct_answer.is_none()
-            && (has_tasks
-                || !all_silent
-                || (!replies.is_empty() && final_text_response.trim().is_empty()));
+        let needs_followup = direct_answer.is_none() && (has_tasks || had_calls);
 
         if needs_followup {
             if iteration + 1 >= max_iterations {
@@ -563,14 +557,14 @@ async fn handle_query(
                 utils::send_usage(&tx, &usage).await;
                 tx.send(Event::Finish.into()).await?;
 
-                persist_turn_pair(
+                finish_turn(
                     &session,
                     &messages,
                     root_user_msg.clone(),
                     &final_text_response,
+                    &trace,
                 )
                 .await?;
-                Session::spawn_labeling(&session);
             } else {
                 info!(
                     "Sub-tasks finished. Launching control query (iteration {})...",
@@ -598,6 +592,7 @@ async fn handle_query(
                     iteration + 1,
                     facts_cache,
                     usage,
+                    trace,
                 )
                 .await?;
             }
@@ -607,8 +602,14 @@ async fn handle_query(
             tx.send(Event::Finish.into()).await?;
             info!("Query processing finished completely.");
 
-            persist_turn_pair(&session, &messages, root_user_msg, &final_text_response).await?;
-            Session::spawn_labeling(&session);
+            finish_turn(
+                &session,
+                &messages,
+                root_user_msg,
+                &final_text_response,
+                &trace,
+            )
+            .await?;
         }
 
         break 'iteration_loop;
@@ -682,6 +683,34 @@ async fn load_facts_prompt(sid: SessionId, user_text: &str) -> String {
     }
 }
 
+/// Everything that follows a finished turn: the pair is stored, then the background jobs start
+/// (session label, dialog map filter, the memory step if skills were used).
+async fn finish_turn(
+    session: &Arc<Mutex<Session>>,
+    messages: &Arc<Mutex<Messages>>,
+    root_user_msg: Option<Message>,
+    final_text_response: &str,
+    trace: &Trace,
+) -> Result<()> {
+    let request = root_user_msg
+        .as_ref()
+        .map(|m| m.extract_texts().join("\n"))
+        .unwrap_or_default();
+
+    persist_turn_pair(session, messages, root_user_msg, final_text_response).await?;
+
+    Session::spawn_labeling(session);
+    Session::spawn_map_filter(session);
+    memory::spawn_record(
+        session.clone(),
+        request,
+        final_text_response.to_owned(),
+        trace.clone(),
+    );
+
+    Ok(())
+}
+
 /// Persists `(User, Assistant)` pair when a top-level turn finishes.
 async fn persist_turn_pair(
     session: &Arc<Mutex<Session>>,
@@ -716,7 +745,10 @@ async fn persist_turn_pair(
 /// Asks the user whether to try again after an error.
 async fn ask_retry(tx: &Sender<Bytes>, prompt: String) -> bool {
     matches!(
-        Dialog::confirm(tx, prompt, Some(Confirm::Yes), tools::DIALOG_TIMEOUT).await,
+        event!(
+            Dialog::confirm(prompt, Some(Confirm::Yes)),
+            tools::DIALOG_TIMEOUT
+        ),
         Ok(Some(Confirm::Yes | Confirm::Always))
     )
 }

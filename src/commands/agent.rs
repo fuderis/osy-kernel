@@ -1,3 +1,6 @@
+//! `osy agent list` and `osy agent new`: shows the running agents; scaffolds a new agent
+//! from the template embedded in the binary (`crates/agent`).
+
 use crate::prelude::*;
 
 use heck::ToPascalCase;
@@ -78,25 +81,33 @@ pub async fn handle_agent_new(name: String, descr: Option<String>) -> Result<()>
     Print::h1("Creating new agent:").render().await?;
 
     let clean_name = name.trim_start_matches("osy-");
-    let folder_name = clean_name.to_string();
     let cargo_name = format!("osy-{clean_name}");
 
-    let process = async {
-        // Extracting embedded template files into clean folder name
-        Print::info(format!("Extracting template into {folder_name}ing...")) // or folder_name
-            .margin_left(1)
-            .render()
-            .await?;
+    let target_dir = if is_osy_root().await {
+        path!("./agents/{clean_name}")
+    } else {
+        path!(clean_name)
+    };
 
-        std::fs::create_dir_all(&folder_name)
+    let process = async {
+        // extracting embedded template files into target directory
+        Print::info(format!(
+            "Extracting template into {}...",
+            target_dir.display()
+        ))
+        .margin_left(1)
+        .render()
+        .await?;
+
+        std::fs::create_dir_all(&target_dir)
             .map_err(|e| format!("Failed to create destination directory: {e}"))?;
 
         AGENT_TEMPLATE
-            .extract(&folder_name)
+            .extract(&target_dir)
             .map_err(|e| format!("Failed to extract agent template: {e}"))?;
 
-        // Processing README.md placeholders if it exists
-        let readme_path = std::path::Path::new(&folder_name).join("README.md");
+        // processing README.md placeholders if it exists
+        let readme_path = target_dir.join("README.md");
         if readme_path.exists() {
             if let Ok(readme_content) = fs::read_to_string(&readme_path).await {
                 let capitalized_name = {
@@ -124,7 +135,7 @@ pub async fn handle_agent_new(name: String, descr: Option<String>) -> Result<()>
 
         let output = Command::new("git")
             .arg("init")
-            .current_dir(&folder_name)
+            .current_dir(&target_dir)
             .output()
             .await
             .map_err(|e| format!("Failed to execute git init: {e}"))?;
@@ -140,7 +151,7 @@ pub async fn handle_agent_new(name: String, descr: Option<String>) -> Result<()>
             .render()
             .await?;
 
-        let cargo_path = std::path::Path::new(&folder_name).join("Cargo.toml");
+        let cargo_path = target_dir.join("Cargo.toml");
         let content = fs::read_to_string(&cargo_path)
             .await
             .map_err(|e| format!("Failed to read Cargo.toml: {e}"))?;
@@ -190,7 +201,8 @@ pub async fn handle_agent_new(name: String, descr: Option<String>) -> Result<()>
     match process.await {
         Ok(()) => {
             Print::success(format!(
-                "Created agent {folder_name} (package: {cargo_name})."
+                "Created agent {} (package: {cargo_name}).",
+                target_dir.display()
             ))
             .margin_top(1)
             .render()
@@ -199,4 +211,35 @@ pub async fn handle_agent_new(name: String, descr: Option<String>) -> Result<()>
         }
         Err(e) => Err(Error::Titled("Failed to create agent".into(), e.into()).into()),
     }
+}
+
+/// Checks whether the current working directory is the `osy` root workspace/crate
+/// (`Cargo.toml` has `name = "osy"` under `[package]`).
+async fn is_osy_root() -> bool {
+    let Ok(content) = fs::read_to_string("Cargo.toml").await else {
+        return false;
+    };
+
+    let mut in_package = false;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            // if you’ve moved on from the [package] section,
+            // there’s no point in looking any further
+            if in_package {
+                break;
+            }
+            in_package = trimmed == "[package]";
+            continue;
+        }
+
+        if in_package && (trimmed.starts_with("name ") || trimmed.starts_with("name=")) {
+            if let Some((_, raw_val)) = trimmed.split_once('=') {
+                let pkg_name = raw_val.trim().trim_matches('"').trim_matches('\'');
+                return pkg_name == "osy";
+            }
+        }
+    }
+
+    false
 }

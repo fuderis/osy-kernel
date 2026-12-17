@@ -17,7 +17,7 @@ pub enum ErrorClass {
 }
 
 /// True if `haystack` contains `code` as a whole number (not a part of a longer number).
-fn has_number(haystack: &str, code: &str) -> bool {
+pub fn has_number(haystack: &str, code: &str) -> bool {
     haystack.match_indices(code).any(|(i, _)| {
         let before = haystack[..i].chars().next_back();
         let after = haystack[i + code.len()..].chars().next();
@@ -52,8 +52,7 @@ pub fn classify_error(message: &str) -> ErrorClass {
 
     let m = message.to_lowercase();
 
-    if FATAL_WORDS.iter().any(|w| m.contains(w)) || FATAL_CODES.iter().any(|c| has_number(&m, c))
-    {
+    if FATAL_WORDS.iter().any(|w| m.contains(w)) || FATAL_CODES.iter().any(|c| has_number(&m, c)) {
         ErrorClass::Fatal
     } else {
         ErrorClass::Retryable
@@ -86,7 +85,7 @@ pub enum Heal {
 
 /// Decides how to react to a failed LLM step: retry within the limits, then try the fallback model
 /// once, otherwise give up. Fatal errors (see [`classify_error`]) are never retried.
-pub fn heal(
+pub fn heal_strategy(
     message: &str,
     retries: usize,
     max_retries: usize,
@@ -121,43 +120,7 @@ pub fn give_up_message(message: &str) -> String {
 
 /// A short hint for the user about a fatal error.
 pub fn fatal_hint(message: &str) -> String {
-    format!("{message}\nThis error will not go away by retrying: check the API key, the balance, the model name and the request size (`osy config`).")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn transient_errors_are_retryable() {
-        for m in [
-            "HTTP 429 Too Many Requests",
-            "503 Service Unavailable",
-            "connection reset by peer",
-            "stream ended unexpectedly",
-            "request id 4011 failed",
-        ] {
-            assert_eq!(classify_error(m), ErrorClass::Retryable, "{m}");
-        }
-    }
-
-    #[test]
-    fn auth_billing_and_size_errors_are_fatal() {
-        for m in [
-            "HTTP 401 Unauthorized",
-            "Error [403]: forbidden",
-            "Incorrect API key provided",
-            "You exceeded your current quota: insufficient_quota",
-            "This model's maximum context length is 32768 tokens",
-            "model not found: qwen/x",
-        ] {
-            assert_eq!(classify_error(m), ErrorClass::Fatal, "{m}");
-        }
-    }
-
-    #[test]
-    fn number_match_respects_boundaries() {
-        assert!(has_number("status 401.", "401"));
-        assert!(!has_number("id 14012", "401"));
-    }
+    format!(
+        "{message}\nThis error will not go away by retrying: check the API key, the balance, the model name and the request size (`osy config`)."
+    )
 }

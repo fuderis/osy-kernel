@@ -1,3 +1,6 @@
+//! `osy status`, `osy refresh` and `osy config`: component status, reload of config and agents,
+//! open the config in the editor.
+
 use crate::prelude::*;
 
 use osy_share::{AgentMeta, StatusData};
@@ -144,10 +147,6 @@ pub async fn handle_health_config() -> Result<()> {
     #[cfg(target_os = "macos")]
     let opener = "open";
 
-    #[cfg(target_os = "windows")]
-    let opener = "explorer";
-
-    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     match Command::new(opener).arg(&path).spawn() {
         Ok(_) => {
             Print::success("Config file opened in default editor.")

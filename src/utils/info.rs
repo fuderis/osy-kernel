@@ -1,3 +1,5 @@
+//! System info for the prompt: OS, architecture, kernel and the Linux desktop environment.
+
 use crate::prelude::*;
 
 use std::env;

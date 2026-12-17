@@ -1,12 +1,17 @@
+//! Common imports of the agent template (`use crate::prelude::*`): config, errors, logger,
+//! the `event!` macro, the shared DTOs and the ecosystem crates.
+
 #![allow(unused_imports)]
 
 // Domain crates
 pub use crate::{config::Config, error::Error};
-pub use osy_share::{CommandResult, Dialog, Event, Id, ToolQuery};
+pub use osy_event::event;
+pub use osy_share::{CommandResult, Dialog, Event, Id, ScriptLang::*, ToolQuery};
 
 // Basic primitives
 pub use atoman::{
     DynError, Result, StdResult,
+    config::ConfigExt,
     logger::{LogExt, Logger, Span, error, info, log, warn},
     shared::{SharedMap, SharedSet},
     state::{State, StateGuard},

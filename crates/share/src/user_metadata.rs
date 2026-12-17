@@ -1,3 +1,6 @@
+//! Stored metadata of a user (session list, last session) and of a session (title, number of
+//! pairs), and `SessionInfo` that the client sends on init (OS, working directory, timezone).
+
 use crate::SessionId;
 
 use serde::{Deserialize, Serialize};
@@ -20,7 +23,7 @@ pub struct SessionMetadata {
     /// Session title.
     pub title: Option<String>,
     /// Total message pairs count (`User -> Assistant`).
-    pub message_count: usize,
+    pub pairs_count: usize,
 }
 
 /// User session info.

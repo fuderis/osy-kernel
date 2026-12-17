@@ -1,4 +1,7 @@
-use crate::{prelude::*, utils};
+//! `osy chat`, `chat new` and `chat remove`: opens or creates a session, runs the chat loop
+//! and flushes the session state on exit.
+
+use crate::{chat, prelude::*, utils};
 
 use anylm::api::Message;
 use chrono::Local;
@@ -25,7 +28,7 @@ pub async fn handle_chat(
 
     let (target_sid, is_fresh_session) = if let Some(session_id) = sid {
         (session_id, false)
-    } else if let Some(selected_sid) = utils::select_session(&client, &base_url, uid).await? {
+    } else if let Some(selected_sid) = chat::select_session(&client, &base_url, uid).await? {
         (selected_sid, false)
     } else {
         (SessionId::new(uid), true)
@@ -144,7 +147,7 @@ async fn run_chat_session(
     let session_id = State::from(sid);
 
     // init session handling
-    utils::init_session(
+    chat::init_session(
         &client,
         &base_url,
         session_id.get_cloned(),
@@ -158,7 +161,7 @@ async fn run_chat_session(
             let alt_color = cfg.theme.alt_color();
             let brand_color = cfg.theme.brand_color();
 
-            let trimmed = match utils::render_input(&client, base_url.clone(), &session_id).await {
+            let trimmed = match chat::render_input(&client, base_url.clone(), &session_id).await {
                 Ok(input) => input,
                 Err(e) if e.to_string() == "exit" => break,
                 Err(e) => return Err(e),
@@ -192,7 +195,7 @@ async fn run_chat_session(
             warn!("{query_url}");
 
             // render response message
-            utils::render_response(
+            chat::render_response(
                 query_url,
                 HandleQuery {
                     current_path: std::env::current_dir().ok(),

@@ -89,39 +89,3 @@ impl Usage {
         limit > 0 && self.total() >= limit
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn counters_and_budget() {
-        let usage = Usage::new();
-        usage.add_prompt(100);
-        usage.add_completion(10);
-        assert_eq!(
-            (usage.prompt(), usage.completion(), usage.total()),
-            (100, 10, 110)
-        );
-        assert!(!usage.exceeded(0), "0 means unlimited");
-        assert!(!usage.exceeded(111));
-        assert!(usage.exceeded(110));
-    }
-
-    #[test]
-    fn clones_share_the_counter() {
-        let a = Usage::new();
-        let b = a.clone();
-        b.add_prompt(10);
-        assert_eq!(a.prompt(), 10);
-    }
-
-    #[test]
-    fn empty_text_costs_nothing_and_longer_text_costs_more() {
-        assert_eq!(text_tokens(""), 0);
-        let short = text_tokens("hello");
-        let long = text_tokens(&"hello world, this is a longer sentence. ".repeat(20));
-        assert!(short > 0);
-        assert!(long > short);
-    }
-}

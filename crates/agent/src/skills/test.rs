@@ -1,8 +1,8 @@
-//! Example tools. Copy the one that is closest to what you need.
+//! Example tools for tests.
 //!
 //! * `hello`        : the minimal tool (one argument, one answer);
 //! * `progress`     : streams `Event::Thinking` status lines while working;
-//! * `confirm_demo` : asks the user with `Dialog::Confirm`, then runs a script on the user's machine;
+//! * `confirm`      : asks the user with `Dialog::Confirm`, then runs a script on the user's machine;
 //! * `where`        : reads `current_path`, the directory where the user's CLI was started.
 //!
 //! A handler gets the channel `tx` (events go to the kernel, which forwards them to the user or to
@@ -24,8 +24,7 @@ pub async fn handle_hello(tx: Sender<Bytes>, query: ToolQuery<HelloAction>) -> R
     let ToolQuery { payload, .. } = query;
 
     let target = payload.name.unwrap_or("World".into());
-    tx.send(Event::Answer(format!("Hello, {target}!")).into())
-        .await?;
+    event!(Answer("Hello, {target}!"))?;
 
     Ok(())
 }
@@ -45,13 +44,11 @@ pub async fn handle_progress(tx: Sender<Bytes>, query: ToolQuery<ProgressAction>
     let steps = query.payload.steps.unwrap_or(3).clamp(1, 10);
 
     for step in 1..=steps {
-        tx.send(Event::Thinking(format!("Working... step {step}/{steps}")).into())
-            .await?;
+        event!(Thinking("Working... step {step}/{steps}"))?;
         tokio::time::sleep(Duration::from_millis(400)).await;
     }
 
-    tx.send(Event::Answer(format!("Done in {steps} steps.")).into())
-        .await?;
+    event!(Answer("Done in {steps} steps."))?;
 
     Ok(())
 }
@@ -59,7 +56,7 @@ pub async fn handle_progress(tx: Sender<Bytes>, query: ToolQuery<ProgressAction>
 // --- confirm_demo: Dialog::Confirm + a script on the client ----------------------------------------
 
 #[derive(Deserialize, Schema)]
-pub struct ConfirmDemoAction {
+pub struct ConfirmAction {
     /// Text to print on the user's machine.
     pub text: String,
 }
@@ -68,30 +65,26 @@ pub struct ConfirmDemoAction {
 /// (or the timeout expires). `Dialog::script` would ask by itself (the script is shown first);
 /// use `Dialog::confirmed_script` after your own confirmation, so the user is asked only once.
 #[log()]
-pub async fn handle_confirm_demo(
-    tx: Sender<Bytes>,
-    query: ToolQuery<ConfirmDemoAction>,
-) -> Result<()> {
+pub async fn handle_confirm(tx: Sender<Bytes>, query: ToolQuery<ConfirmAction>) -> Result<()> {
     let text = query.payload.text;
 
-    let answer = Dialog::confirm(
-        &tx,
-        format!("Print `{text}` on your machine?"),
-        Some(Confirm::Yes),
-        Duration::from_secs(60),
-    )
-    .await?;
+    let answer = event!(
+        Dialog::confirm(
+            format!("Print `{text}` on your machine?"),
+            Some(Confirm::Yes)
+        ),
+        60
+    )?;
 
     if !matches!(answer, Some(Confirm::Yes) | Some(Confirm::Always)) {
-        tx.send(Event::Answer("Cancelled by the user.".into()).into())
-            .await?;
+        event!(Answer("Cancelled by the user."))?;
         return Ok(());
     }
 
     // the script runs in the CLI process of the user; `use_sudo = true` would run it as root
     // (the CLI asks for the password itself, it never reaches the kernel or the model)
     let code = format!("echo '{}'", text.replace('\'', ""));
-    let result = Dialog::confirmed_script(&tx, code, false, Duration::from_secs(30)).await?;
+    let result = event!(Dialog::silent_script(Shell, code), 30)?;
 
     let reply = match result {
         Some(CommandResult {
@@ -109,7 +102,7 @@ pub async fn handle_confirm_demo(
         }
         None => "The script did not finish in time.".to_string(),
     };
-    tx.send(Event::Answer(reply).into()).await?;
+    event!(Answer(reply))?;
 
     Ok(())
 }
@@ -129,6 +122,7 @@ pub async fn handle_where(tx: Sender<Bytes>, query: ToolQuery<WhereAction>) -> R
     let ToolQuery {
         current_path,
         payload,
+        ..
     } = query;
 
     let dir = current_path.unwrap_or_else(|| PathBuf::from("."));
@@ -147,7 +141,7 @@ pub async fn handle_where(tx: Sender<Bytes>, query: ToolQuery<WhereAction>) -> R
         out.push_str(&format!("\nEntries: {}", names.join(", ")));
     }
 
-    tx.send(Event::Answer(out).into()).await?;
+    event!(Answer(out))?;
 
     Ok(())
 }

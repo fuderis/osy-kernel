@@ -1,3 +1,5 @@
+//! `osy run` and `osy server start|stop|restart|status`: control of the kernel server process.
+
 use crate::prelude::*;
 
 use osy_share::{AgentMeta, StatusData};
@@ -151,32 +153,14 @@ pub async fn handle_server_stop(force: bool) -> Result<()> {
     let cfg = Config::get();
     let port = cfg.server.port;
 
-    #[cfg(unix)]
-    {
-        let signal = if force { "-9" } else { "-15" };
+    let signal = if force { "-9" } else { "-15" };
 
-        let _ = Command::new("fuser")
-            .args(["-k", signal, &format!("{port}/tcp")])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-            .await;
-    }
-
-    #[cfg(windows)]
-    {
-        let force_flag = if force { "/f /t" } else { "/f" };
-        let cmd = format!(
-            "for /f \"tokens=5\" %a in ('netstat -aon ^| findstr \":{}\"') do taskkill {} /pid %a",
-            port, force_flag
-        );
-        let _ = Command::new("cmd")
-            .args(["/C", &cmd])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-            .await;
-    }
+    let _ = Command::new("fuser")
+        .args(["-k", signal, &format!("{port}/tcp")])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .await;
 
     Print::field("Status", str!("Offline".red()))
         .render()

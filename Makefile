@@ -3,11 +3,14 @@ SHELL := /bin/bash
 
 SERVER_PORT ?= 7878
 INSTALL_DIR ?= /usr/local/bin
+EXCLUDED_AGENTS ?= osy-agent
 
 .PHONY: stop check build install install-agents install-agent install-all prepare
 
 AGENT_ARG := $(word 2,$(MAKECMDGOALS))
 AGENT_NAME := $(if $(name),$(name),$(if $(filter-out install-agent,$(AGENT_ARG)),$(AGENT_ARG),))
+
+FORCE ?= 0
 
 # 0. Helper: creates agents/ dir and copies /crates/agent as a stub to satisfy workspace glob
 prepare:
@@ -45,22 +48,37 @@ check: prepare
 	@[[ -f Cargo.toml ]]              || { echo "  ✗ Cargo.toml not found" >&2; exit 1; }
 	@printf "  \033[32m✓\033[0m Environment ready\n"
 
-# 3. Building kernel/non-agent crates with Cargo
+# 3. Building kernel/non-agent crates with Cargo (EXCLUDED_AGENTS are compiled too)
 build: check
 	@printf "\n\033[1mBuilding kernel binaries\033[0m\n"
+	@if [[ "$(FORCE)" == "1" ]]; then \
+		cargo clean --release; \
+	fi
 	@METADATA="$$(cargo metadata --format-version=1 --no-deps)"; \
 	ROOT_DIR="$$(jq -r '.workspace_root' <<< "$$METADATA")"; \
-	EXCLUDED_PKGS=$$(jq -r --arg root "$$ROOT_DIR" '.packages[] | select((.manifest_path | ltrimstr($$root + "/")) | startswith("agents/")) | .name' <<< "$$METADATA"); \
+	EXCLUDED_PKGS=$$(jq -r --arg root "$$ROOT_DIR" ' \
+		(.workspace_members // []) as $$members | \
+		.packages[] \
+		| select(($$members | length == 0) or (.id as $$id | $$members | index($$id) != null)) \
+		| . as $$pkg \
+		| ($$pkg.manifest_path | sub("^" + ($$root | sub("/$$"; "")) + "/"; "")) as $$rel_path \
+		| select($$rel_path == "agents" or ($$rel_path | startswith("agents/"))) \
+		| $$pkg.name' <<< "$$METADATA"); \
 	EXCLUDE_ARGS=(); \
 	for pkg in $$EXCLUDED_PKGS; do \
 		EXCLUDE_ARGS+=(--exclude "$$pkg"); \
 	done; \
-	cargo build --release --workspace "$${EXCLUDE_ARGS[@]}"
+	if [[ $${#EXCLUDE_ARGS[@]} -gt 0 ]]; then \
+		cargo build --release --workspace "$${EXCLUDE_ARGS[@]}"; \
+	else \
+		cargo build --release --workspace; \
+	fi
 	@printf "  \033[32m✓\033[0m Compilation completed\n"
 
-# 4. Installing kernel in system
-install: stop build
+# 4. Installing kernel in system (excludes agents/ and EXCLUDED_AGENTS)
+install: build
 	@printf "\n\033[1mInstalling binaries\033[0m\n"
+	@$(MAKE) --no-print-directory stop SERVER_PORT="$(SERVER_PORT)" INSTALL_DIR="$(INSTALL_DIR)"
 	@if [[ -w "$(INSTALL_DIR)" ]]; then \
 		INSTALL_CMD="install"; \
 	else \
@@ -68,10 +86,18 @@ install: stop build
 	fi; \
 	METADATA="$$(cargo metadata --format-version=1 --no-deps)"; \
 	ROOT_DIR="$$(jq -r '.workspace_root' <<< "$$METADATA")"; \
-	BINARIES=$$(jq -r --arg root "$$ROOT_DIR" ' \
+	BINARIES=$$(jq -r --arg root "$$ROOT_DIR" --arg excluded "$(EXCLUDED_AGENTS)" ' \
+		($$excluded | split(" ") | map(select(length > 0))) as $$excl_list | \
+		(.workspace_members // []) as $$members | \
 		.packages[] \
-		| select(((.manifest_path | ltrimstr($$root + "/")) | startswith("agents/")) | not) \
-		| .targets[] \
+		| select(($$members | length == 0) or (.id as $$id | $$members | index($$id) != null)) \
+		| . as $$pkg \
+		| ($$pkg.manifest_path | sub("^" + ($$root | sub("/$$"; "")) + "/"; "")) as $$rel_path \
+		| select( \
+			(($$rel_path == "agents" or ($$rel_path | startswith("agents/"))) or ($$excl_list | index($$pkg.name) != null)) \
+			| not \
+		) \
+		| $$pkg.targets[] \
 		| select(.kind | any(. == "bin")) \
 		| .name' <<< "$$METADATA"); \
 	for bin in $$BINARIES; do \

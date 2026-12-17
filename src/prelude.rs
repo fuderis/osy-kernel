@@ -1,12 +1,17 @@
+//! Common imports of the kernel (`use crate::prelude::*`): config, errors, logger, shared state
+//! and the ecosystem crates.
+
 #![allow(unused_imports)]
 
 // Domain crates
 pub use crate::{config::Config, error::Error};
-pub use osy_share::{Id, SessionId};
+pub use osy_event::event;
+pub use osy_share::{Dialog, Event, Id, ScriptLang::*, SessionId};
 
 // Basic primitives
 pub use atoman::{
     DynError, Result, StdResult,
+    config::ConfigExt,
     logger::{LogExt, Logger, Span, error, info, log, trace, warn},
     shared::{SharedMap, SharedSet},
     state::{State, StateGuard},

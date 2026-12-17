@@ -1,4 +1,12 @@
-use crate::{Manager, prelude::*, utils::secrets};
+//! One agent tool call over IPC. `handle_tool_call` serves direct calls; `handle_tool` restarts a
+//! dead agent (one retry), relays dialogs, substitutes secret placeholders and collects the result.
+
+use crate::{
+    Manager,
+    prelude::*,
+    user::{Session, UserState, session::SharedSession},
+    utils,
+};
 
 use anylm::api::{ToolCall, ToolCallFunction};
 use osy_share::{Event, ToolQuery};
@@ -6,17 +14,28 @@ use pearce::Callback;
 
 /// API: Handles skill tool call.
 pub async fn handle_tool_call(
-    skill_and_tool: Paths<(String, String)>,
+    paths: Paths<(SessionId, String, String)>,
     query: Json<ToolQuery<JsonValue>>,
 ) -> Response {
-    let (skill_name, tool_name) = skill_and_tool.0;
+    let (sid, skill_name, tool_name) = paths.0;
     let ToolQuery {
         current_path,
         payload,
+        ..
     } = query.0;
 
     Response::ok().stream(
         async move |tx| {
+            // a tool is always called in the context of an active session
+            let session = match Session::require(&sid) {
+                Ok(session) => session,
+                Err(e) => {
+                    error!("[handle_tool_call{{sid={sid}}}] {e}");
+                    tx.send(Event::Error(e.to_string()).into()).await.ok();
+                    return;
+                }
+            };
+
             let Some(agent) = Manager::get_by_skill(&skill_name).await else {
                 let err_msg = format!("Agent for skill `{skill_name}` not found.");
                 error!("[handle_tool_call] {err_msg}");
@@ -45,6 +64,7 @@ pub async fn handle_tool_call(
                 skill_name,
                 tool_call,
                 current_path,
+                session,
                 tx.clone(),
             )
             .await
@@ -63,7 +83,11 @@ pub async fn handle_tool_call(
     )
 }
 
-/// Performs a single call to the agent's tool via IPC.
+/// Performs a single call to the agent's tool via IPC (in the context of the `session`).
+///
+/// The session gives the call its identity (`sid` goes into the agent's request path) and its owner:
+/// placeholders of the owner's secrets are replaced by the real values on the way to the agent,
+/// and the result is masked back on the way to the model.
 #[log()]
 pub async fn handle_tool(
     client: Client,
@@ -72,17 +96,21 @@ pub async fn handle_tool(
     skill_name: String,
     tool_call: ToolCall,
     current_path: Option<PathBuf>,
+    session: SharedSession,
     tx: Sender<Bytes>,
 ) -> Result<(String, String)> {
+    // the session lock is held only to read the identity, never across the IPC call
+    let user = UserState::get(session.lock().await.user_id);
+
     let func = tool_call.func;
     let tool_call_id = tool_call.id;
     // a call made by the model (not a direct CLI call): its errors must reach the model
     let by_model = !tool_call_id.is_empty();
     // secret-looking arguments never go to the logs or to the client
-    let log_json = secrets::redact_args(&func.json_str).replace('\n', " ");
+    let log_json = utils::redact_secret_args(&func.json_str).replace('\n', " ");
 
     let msg = format!(
-        "Calling `{agent_name}.{skill_name}.{}` tool: {log_json}",
+        "Calling `{agent_name} agent -> {skill_name}.{}` tool: {log_json}",
         func.name
     );
     info!("{msg}");
@@ -93,7 +121,9 @@ pub async fn handle_tool(
         // placeholders of secrets entered by the user are replaced by the real values only here,
         // on the way to the agent: the model never sees them
         Ok(mut payload) => {
-            secrets::resolve_json(&mut payload);
+            if let Some(user) = &user {
+                user.resolve_secret_json(&mut payload);
+            }
             payload
         }
         // invalid arguments are the model's mistake: tell it instead of aborting the whole skill
@@ -215,5 +245,9 @@ pub async fn handle_tool(
     }
 
     // a tool could echo a secret back: hide it from the model
-    Ok((tool_call_id, secrets::mask(&full_text)))
+    let full_text = match &user {
+        Some(user) => user.mask_secrets(&full_text),
+        None => full_text,
+    };
+    Ok((tool_call_id, full_text))
 }

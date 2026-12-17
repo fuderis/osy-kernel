@@ -1,10 +1,22 @@
+//! `#[derive(Skill)]`: turns the skill enum of an agent into the skill list, the tool schemas and
+//! the tool dispatch.
+//!
+//! * the doc comment of a variant is the skill description the orchestrator sees;
+//! * `#[skill(prompt = ..)]` adds rules for the skill's own model;
+//! * `#[tool(name, description, action, no_action)]` declares a tool; the handler is
+//!   `handle_<name>(tx, ToolQuery<<Name>Action>)` in the module named after the variant.
+
 use proc_macro::TokenStream;
 use quote::quote;
-use syn::{Attribute, Data, DeriveInput, Expr, Ident, LitStr, Meta, parse_macro_input};
+use syn::{
+    Attribute, Data, DeriveInput, Expr, Ident, LitStr, Meta, Token, parse_macro_input,
+    punctuated::Punctuated,
+};
 
 struct ToolMeta {
     name: LitStr,
-    description: LitStr,
+    /// A string literal, a constant or a call that gives the description.
+    description: Expr,
     handler: Ident,
     action_type: proc_macro2::TokenStream,
     no_action: bool,
@@ -13,9 +25,8 @@ struct ToolMeta {
 struct SkillMeta {
     module: Ident,
     description: String,
-    prompt: String,
-    /// `#[skill(facts = true)]`: the skill's LLM gets `remember_fact` / `search_fact`.
-    facts: bool,
+    /// A string literal, a constant, or a `format!(...)` expression.
+    prompt: Option<Expr>,
     tools: Vec<ToolMeta>,
 }
 
@@ -58,10 +69,20 @@ fn extract_doc_description(attrs: &[Attribute]) -> String {
 #[proc_macro_derive(Skill, attributes(skill, tool))]
 pub fn derive_agent_skill(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
+    match expand_derive_skill(input) {
+        Ok(tokens) => tokens.into(),
+        Err(err) => err.to_compile_error().into(),
+    }
+}
+
+fn expand_derive_skill(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     let enum_name = &input.ident;
 
     let Data::Enum(data_enum) = input.data else {
-        panic!("Skills can only be derived for enums");
+        return Err(syn::Error::new_spanned(
+            &input.ident,
+            "`Skill` can only be derived for enums",
+        ));
     };
 
     let mut skills_list_arms = Vec::new();
@@ -70,7 +91,7 @@ pub fn derive_agent_skill(input: TokenStream) -> TokenStream {
 
     for variant in data_enum.variants {
         let variant_name = &variant.ident;
-        let meta = parse_variant_attributes(variant_name, &variant.attrs);
+        let meta = parse_variant_attributes(variant_name, &variant.attrs)?;
         let module = meta.module;
 
         let base_prompt = format!(
@@ -79,22 +100,31 @@ pub fn derive_agent_skill(input: TokenStream) -> TokenStream {
             meta.description
         );
 
-        let final_prompt = if meta.prompt.trim().is_empty() {
-            base_prompt
-        } else {
-            format!("{}\n\n{}", base_prompt, meta.prompt)
+        let final_prompt_expr = match meta.prompt {
+            Some(prompt_expr) => quote! {
+                {
+                    let extra = #prompt_expr;
+                    if extra.trim().is_empty() {
+                        #base_prompt.to_string()
+                    } else {
+                        format!("{}\n\n{}", #base_prompt, extra)
+                    }
+                }
+            },
+            None => quote! {
+                #base_prompt.to_string()
+            },
         };
 
         let description = meta.description;
-        let facts = meta.facts;
 
         // 1. Forming skills_list()
         skills_list_arms.push(quote! {
             ::osy_share::Skill::new(
                 str!(#enum_name::#variant_name),
                 #description,
-                #final_prompt,
-            ).with_facts(#facts)
+                #final_prompt_expr,
+            )
         });
 
         // 2. Generating tools_list()
@@ -151,7 +181,7 @@ pub fn derive_agent_skill(input: TokenStream) -> TokenStream {
         });
     }
 
-    let expanded = quote! {
+    Ok(quote! {
         impl #enum_name {
             pub fn skills_list() -> Vec<::osy_share::Skill> {
                 vec![
@@ -173,12 +203,10 @@ pub fn derive_agent_skill(input: TokenStream) -> TokenStream {
                 }
             }
         }
-    };
-
-    TokenStream::from(expanded)
+    })
 }
 
-fn parse_variant_attributes(variant_name: &Ident, attrs: &[Attribute]) -> SkillMeta {
+fn parse_variant_attributes(variant_name: &Ident, attrs: &[Attribute]) -> syn::Result<SkillMeta> {
     let module_str = to_snake_case_lower(variant_name);
     let module_ident = Ident::new(&module_str, variant_name.span());
     let description = extract_doc_description(attrs);
@@ -186,100 +214,123 @@ fn parse_variant_attributes(variant_name: &Ident, attrs: &[Attribute]) -> SkillM
     let mut meta = SkillMeta {
         module: module_ident.clone(),
         description,
-        prompt: String::new(),
-        facts: false,
+        prompt: None,
         tools: Vec::new(),
     };
 
     for attr in attrs {
         if attr.path().is_ident("skill") {
             let nested = attr
-                .parse_args_with(
-                    syn::punctuated::Punctuated::<Meta, syn::Token![,]>::parse_terminated,
-                )
-                .unwrap_or_else(|err| {
-                    panic!(
-                        "Failed to parse skill attribute on variant {}: {}",
-                        variant_name, err
+                .parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
+                .map_err(|err| {
+                    syn::Error::new_spanned(
+                        attr,
+                        format!(
+                            "Failed to parse `#[skill(...)]` on variant `{variant_name}`: {err}"
+                        ),
                     )
-                });
+                })?;
 
             for item in nested {
-                if let Meta::NameValue(nv) = item {
-                    if nv.path.is_ident("prompt") {
-                        if let Expr::Lit(expr_lit) = nv.value {
-                            if let syn::Lit::Str(s) = expr_lit.lit {
-                                meta.prompt = s.value();
-                            }
-                        }
-                    } else if nv.path.is_ident("facts") {
-                        if let Expr::Lit(expr_lit) = nv.value {
-                            if let syn::Lit::Bool(b) = expr_lit.lit {
-                                meta.facts = b.value;
-                            }
-                        }
+                match item {
+                    Meta::NameValue(nv) if nv.path.is_ident("prompt") => {
+                        meta.prompt = Some(nv.value.clone());
+                    }
+                    other => {
+                        return Err(syn::Error::new_spanned(
+                            other,
+                            "Unknown or malformed item in `#[skill(...)]`",
+                        ));
                     }
                 }
             }
         } else if attr.path().is_ident("tool") {
             let nested = attr
-                .parse_args_with(
-                    syn::punctuated::Punctuated::<Meta, syn::Token![,]>::parse_terminated,
-                )
-                .unwrap_or_else(|err| {
-                    panic!(
-                        "Failed to parse tool options on variant {}: {}",
-                        variant_name, err
+                .parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
+                .map_err(|err| {
+                    syn::Error::new_spanned(
+                        attr,
+                        format!(
+                            "Failed to parse `#[tool(...)]` on variant `{variant_name}`: {err}"
+                        ),
                     )
-                });
+                })?;
 
             let mut tool_name: Option<LitStr> = None;
-            let mut tool_desc: Option<LitStr> = None;
-            let mut explicit_action: Option<String> = None;
+            let mut tool_desc: Option<Expr> = None;
+            let mut explicit_action: Option<LitStr> = None;
             let mut no_action = false;
+            let mut errors: Option<syn::Error> = None;
+
+            let mut push_err = |err: syn::Error| match &mut errors {
+                Some(existing) => existing.combine(err),
+                None => errors = Some(err),
+            };
 
             for item in nested {
                 match item {
-                    Meta::NameValue(nv) => {
-                        if nv.path.is_ident("name") {
-                            if let Expr::Lit(expr_lit) = nv.value {
-                                if let syn::Lit::Str(s) = expr_lit.lit {
-                                    tool_name = Some(s);
-                                }
-                            }
-                        } else if nv.path.is_ident("description") {
-                            if let Expr::Lit(expr_lit) = nv.value {
-                                if let syn::Lit::Str(s) = expr_lit.lit {
-                                    tool_desc = Some(s);
-                                }
-                            }
-                        } else if nv.path.is_ident("action") {
-                            if let Expr::Lit(expr_lit) = nv.value {
-                                if let syn::Lit::Str(s) = expr_lit.lit {
-                                    explicit_action = Some(s.value());
-                                }
+                    Meta::NameValue(nv) if nv.path.is_ident("name") => {
+                        if let Expr::Lit(expr_lit) = &nv.value {
+                            if let syn::Lit::Str(s) = &expr_lit.lit {
+                                tool_name = Some(s.clone());
+                                continue;
                             }
                         }
+                        push_err(syn::Error::new_spanned(
+                            &nv.value,
+                            "`name` in `#[tool(...)]` must be a string literal",
+                        ));
                     }
-                    Meta::Path(path) => {
-                        if path.is_ident("no_action") {
-                            no_action = true;
+                    Meta::NameValue(nv) if nv.path.is_ident("description") => {
+                        // a literal, a constant or a call
+                        tool_desc = Some(nv.value.clone());
+                    }
+                    Meta::NameValue(nv) if nv.path.is_ident("action") => {
+                        if let Expr::Lit(expr_lit) = &nv.value {
+                            if let syn::Lit::Str(s) = &expr_lit.lit {
+                                explicit_action = Some(s.clone());
+                                continue;
+                            }
                         }
+                        push_err(syn::Error::new_spanned(
+                            &nv.value,
+                            "`action` in `#[tool(...)]` must be a string literal",
+                        ));
                     }
-                    _ => {}
+                    Meta::Path(path) if path.is_ident("no_action") => {
+                        no_action = true;
+                    }
+                    other => {
+                        push_err(syn::Error::new_spanned(
+                            other,
+                            "Unknown or malformed item in `#[tool(...)]`",
+                        ));
+                    }
                 }
             }
 
-            let name_lit = tool_name.expect("Tool name is required.");
-            let desc_lit = tool_desc.expect("Tool description is required.");
-            let raw_name = name_lit.value();
+            if let Some(err) = errors {
+                return Err(err);
+            }
 
+            let name_lit = tool_name.ok_or_else(|| {
+                syn::Error::new_spanned(attr, "Tool `name` is required in `#[tool(...)]`")
+            })?;
+            let desc_lit = tool_desc.ok_or_else(|| {
+                syn::Error::new_spanned(attr, "Tool `description` is required in `#[tool(...)]`")
+            })?;
+
+            let raw_name = name_lit.value();
             let handler_name = format!("handle_{}", raw_name);
             let handler = Ident::new(&handler_name, name_lit.span());
 
             let action_type = if let Some(custom_action) = explicit_action {
-                let parsed_path: syn::Path = syn::parse_str(&custom_action)
-                    .unwrap_or_else(|_| panic!("Invalid action path string: `{}`", custom_action));
+                let parsed_path: syn::Path = custom_action.parse().map_err(|_| {
+                    syn::Error::new_spanned(
+                        &custom_action,
+                        format!("Invalid action path string: `{}`", custom_action.value()),
+                    )
+                })?;
                 quote! { #parsed_path }
             } else {
                 let pascal_name: String = raw_name
@@ -308,5 +359,5 @@ fn parse_variant_attributes(variant_name: &Ident, attrs: &[Attribute]) -> SkillM
         }
     }
 
-    meta
+    Ok(meta)
 }

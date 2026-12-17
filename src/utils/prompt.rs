@@ -1,10 +1,24 @@
+//! Prompt helpers: the session's local time, the CLI's `SessionInfo` and the base system prompt
+//! (OS, working directory, time).
+
 use crate::{prelude::*, utils};
 
+use chrono::{FixedOffset, Local};
 use osy_share::SessionInfo;
+
+/// Returns session local date time
+pub fn now_local(timezone_m: i16) -> DateTime<FixedOffset> {
+    let offset_seconds = (timezone_m as i32) * 60;
+    let tz =
+        FixedOffset::east_opt(offset_seconds).unwrap_or_else(|| FixedOffset::east_opt(0).unwrap());
+
+    let utc_now = Utc::now();
+    utc_now.with_timezone(&tz)
+}
 
 // Returns local session info (for CLI chat).
 pub fn session_info(sid: SessionId) -> SessionInfo {
-    let tz_minutes = (chrono::Local::now().offset().local_minus_utc() / 60) as i16;
+    let tz_minutes = (Local::now().offset().local_minus_utc() / 60) as i16;
     SessionInfo {
         id: sid,
         system_info: Some(utils::system_info()),
@@ -16,7 +30,7 @@ pub fn session_info(sid: SessionId) -> SessionInfo {
 /// Generates the base system prompt
 pub fn system_prompt(info: &SessionInfo, cfg: &Config) -> String {
     let now_utc = Utc::now();
-    let now_local = utils::now_local(info.timezone);
+    let now_local = now_local(info.timezone);
 
     cfg.llm
         .system_prompt()
@@ -29,7 +43,7 @@ pub fn system_prompt(info: &SessionInfo, cfg: &Config) -> String {
                 .unwrap_or("Unknown OS"),
         )
         .replace(
-            "{CURRENT_PATH}",
+            "{CURRENT_DIR}",
             &info
                 .current_path
                 .as_ref()

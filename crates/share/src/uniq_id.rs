@@ -1,3 +1,6 @@
+//! `Id`: a UUIDv7 wrapper for dialog and callback identifiers, with a short 32-character form
+//! for paths and sockets.
+
 use macron::Display;
 use std::fmt;
 use uuid::Uuid;

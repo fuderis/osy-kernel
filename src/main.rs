@@ -13,21 +13,11 @@
 // You should have received a copy of the GNU General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
-pub mod config;
-pub mod error;
-pub mod prelude;
-pub mod utils;
+//! The `osy` binary: the CLI command table and the kernel server routes (`serve`).
+//! Loads `config.toml` and `guard.toml` on start.
 
-pub mod manager;
-pub mod user;
-
-pub mod commands;
-pub mod handlers;
-pub mod tools;
-
-use manager::Manager;
+use osy::{commands, config::*, handlers, manager::Manager, prelude::*};
 use pearce::Server;
-use prelude::*;
 
 use rigging::{CommandContext, Commands, pkg_meta, widgets::Print};
 
@@ -35,8 +25,9 @@ use rigging::{CommandContext, Commands, pkg_meta, widgets::Print};
 async fn main() -> Result<()> {
     use commands as cmds;
 
-    // init config
+    // init config & the script guard rules (`guard.toml` next to `config.toml`)
     Config::init(path!("$config$/config.toml")).await?;
+    GuardRules::init(path!("$config$/guard.toml")).await?;
 
     // handle arguments
     if let Err(e) =
@@ -133,22 +124,36 @@ async fn main() -> Result<()> {
             )
             //    TRACING
             .cmd(
-                "trace -u|--uid= -n|--new=true",
+                "trace -u|--uid= -a|--agent= -n|--only-new=true",
                 "Trace live ecosystem log files dynamically.",
                 |ctx| async move {
-                    cmds::handle_trace(ctx.get_opt::<u64>("uid")?, ctx.get("new")?).await
+                    cmds::handle_trace(ctx.get_opt::<u64>("uid")?, ctx.get_opt("agent")?, ctx.get("only-new")?).await
                 },
             )
             //    SKILLS
             .cmd(
-                "do {skill} {payload..} -u|--uid=0 --sid= -n|--new=false -l|--load=false",
-                "Executes agent skills directly.",
-                handle_skill_execution,
-            )
-            .cmd(
-                "{skill} {payload..} -u|--uid=0 --sid= -n|--new=false -l|--load=false",
-                "Executes agent skills directly.",
-                handle_skill_execution,
+                "{alias} {payload..}",
+                "Executes agent tool (`skill.tool`) or tool `alias` directly.",
+                |ctx| async move {
+                    let alias = ctx.get::<String>("alias")?;
+                    let payload: Vec<String> = ctx
+                        .get_list("payload")
+                        .map(|l| l.to_vec())
+                        .unwrap_or_default();
+
+                    if let Some((skill, tool)) = alias.split_once('.') {
+                        if skill.is_empty() || tool.is_empty() {
+                            return Err(format!(
+                                "Invalid tool reference '{}': expected '<skill>.<tool>'",
+                                alias
+                            )
+                            .into());
+                        }
+                        cmds::handle_tool_call(skill, tool, &payload).await
+                    } else {
+                        cmds::handle_tool_alias(alias, payload).await
+                    }
+                },
             )
             .run()
             .await
@@ -156,38 +161,12 @@ async fn main() -> Result<()> {
         Print::error(e.to_string()).render().await?;
     }
 
-    async fn handle_skill_execution(ctx: rigging::CommandContext) -> Result<()> {
-        let skill = ctx.get::<String>("skill")?;
-
-        match skill.split_once('.') {
-            Some((skill_name, tool_name)) => {
-                cmds::handle_tool_call(
-                    skill_name,
-                    tool_name,
-                    ctx.get_opt("payload")?.unwrap_or("{}".into()),
-                )
-                .await
-            }
-            None => {
-                cmds::handle_skill_query(
-                    ctx.get("uid")?,
-                    ctx.get_opt("sid")?,
-                    ctx.get("new")?,
-                    ctx.get("load")?,
-                    skill,
-                    ctx.get("payload")?,
-                )
-                .await
-            }
-        }
-    }
-
     Ok(())
 }
 
 /// API: Handles server launching (inline).
 async fn serve(_: CommandContext) -> Result<()> {
-    use crate::handlers as hands;
+    use handlers as hands;
 
     // init logger & agents management
     Logger::init(path!("$state$/logs"), 1000).await?;
@@ -223,6 +202,8 @@ async fn serve(_: CommandContext) -> Result<()> {
         .post("/sessions/{sid}/compact", hands::handle_session_compact)
         .post("/sessions/{sid}/remove", hands::handle_session_remove)
         .post("/sessions/{sid}/clone", hands::handle_session_clone)
+        .post("/sessions/{sid}/rules/get", hands::handle_session_rules_get)
+        .post("/sessions/{sid}/rules/set", hands::handle_session_rules_set)
         .post(
             "/sessions/{sid}/notes/list",
             hands::handle_session_notes_list,
@@ -241,12 +222,15 @@ async fn serve(_: CommandContext) -> Result<()> {
             hands::handle_session_notes_clear,
         )
         //      QUERIES
+        .post("/sessions/{sid}/query", hands::handle_user_query)
         .post(
             "/sessions/{sid}/skills/{skill}/query",
             hands::handle_skill_query,
         )
-        .post("/sessions/{sid}/query", hands::handle_user_query)
-        .post("/skills/{skill}/call/{tool}", hands::handle_tool_call)
+        .post(
+            "/sessions/{sid}/skills/{skill}/call/{tool}",
+            hands::handle_tool_call,
+        )
         .callback(true)
         .run(Config::get().server.port)
         .await?;

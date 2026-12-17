@@ -12,7 +12,7 @@
 **Osy AGENT_NAME** is a specialized modular agent for the **[Osy Kernel](https://github.com/fuderis/osy-kernel)** ecosystem, providing its tools to the orchestrator over local IPC.
 
 The template ships with four example tools (`hello`, `progress`, `confirm_demo`, `where`) in `src/skills/test.rs`:
-replace them with your own. See [docs/agent-guide.md](https://github.com/fuderis/osy-kernel/blob/main/docs/agent-guide.md).
+replace them with your own. See the agent contract in [docs/agent-guide.md](https://github.com/fuderis/osy-kernel/blob/main/docs/agent-guide.md).
 
 ---
 

@@ -1,3 +1,6 @@
+//! `AgentMeta`: the description of an agent (name, description, version, skills, socket path).
+//! The agent prints it with `metadata`; the kernel reads it before starting the agent.
+
 use crate::Skill;
 
 use atoman::State;

@@ -1,209 +1,124 @@
-//! Built-in tools: the model's own capabilities (memory, notes, questions, scripts, web search).
+//! The tools of the orchestrator (`tools_list`). They are available ONLY to the orchestrator: a
+//! skill's model works with nothing but the tools of its own agent.
 //!
-//! Not to be confused with *skills*: those are external agents (`osy-*` binaries) reached over IPC.
+//! * `use_skill`: hands a task to a specialised skill (an agent with its own prompt and tools);
+//! * `run_command`: shell or Python on the user's machine (the fallback when no skill fits, or when
+//!   the user asked for the shell directly);
+//! * `ask_user`: a dialog with the user (confirm, input, select, secret);
+//! * `read_history`: the original messages of one turn of the dialog map;
+//! * `web_search`: a stub that finds nothing until a search backend is connected.
 //!
-//! # Adding a tool
-//!
-//! 1. Create `tools/<tool_name>.rs`: an argument struct (`Deserialize + Schema`), an [`Action`]
-//!    impl (name, description, access) and `async fn run(self, &Ctx) -> Reply`.
-//! 2. Add the type to the `builtin!` list below.
-//!
-//! Parsing, the schema, scopes, dispatch and the "unknown tool" hint are generated from that list.
+//! Everything else (files, media, servers...) is a skill. A skill is not a tool of this module: it is
+//! an agent reached over IPC and run by the skill loop (`handlers::skills`).
 
-pub mod notes;
-pub use notes::ApplyNotes;
-
-pub mod facts;
-pub use facts::{RememberFact, SearchFact};
-
-pub mod history;
-pub use history::ReadHistory;
-
+pub mod command;
 pub mod dialog;
-pub use dialog::AskUser;
-
-pub mod script;
-pub use script::RunScript;
-
+pub mod history;
+pub mod search;
 pub mod skill;
+
+pub use command::{CommandAction, CommandKind, handle_command};
+pub use dialog::{AskUserAction, handle_ask_user};
+pub use history::{ReadHistoryAction, handle_read_history};
+pub use search::{WebSearchAction, handle_web_search};
 pub use skill::{SkillOutcome, UseSkill, handle_skill};
 
-pub mod search;
-pub use search::WebSearch;
+use crate::{memory::Trace, prelude::*, user::UserState};
 
-use crate::{prelude::*, user::Session, utils::secrets};
-
-use anylm::{Tool, api::ToolCall};
-use osy_share::Event;
+use anylm::Tool;
+use osy_share::SessionId;
 
 /// How long the user has to answer a dialog (a question, a retry offer, an agent's dialog).
 pub const DIALOG_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// Who may call a tool.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Access {
-    /// Only the main orchestrator.
-    Main,
-    /// The orchestrator and every skill.
-    Everywhere,
-    /// The orchestrator and skills declared with `#[skill(facts = true)]`.
-    WithFacts,
+/// The schemas of every tool of the orchestrator (see `Manager::get_tools`).
+pub fn tools_list() -> Vec<Tool> {
+    vec![
+        UseSkill::tool(),
+        Tool::typed::<CommandAction>(command::NAME, command::DESCRIPTION),
+        Tool::typed::<AskUserAction>(dialog::NAME, dialog::DESCRIPTION),
+        Tool::typed::<ReadHistoryAction>(history::NAME, history::DESCRIPTION),
+        Tool::typed::<WebSearchAction>(search::NAME, search::DESCRIPTION),
+    ]
 }
 
-impl Access {
-    /// May a skill (`facts`: it is declared with `facts = true`) call such a tool?
-    pub fn in_skill(self, facts: bool) -> bool {
-        match self {
-            Access::Main => false,
-            Access::Everywhere => true,
-            Access::WithFacts => facts,
-        }
-    }
+/// Is it a tool that [`run_tool`] runs (`use_skill` is run by the skill loop instead)?
+pub fn is_direct_tool(name: &str) -> bool {
+    matches!(
+        name,
+        command::NAME | dialog::NAME | history::NAME | search::NAME
+    )
 }
 
-/// Static description of a built-in tool.
-pub trait Action {
-    /// Tool name as the model sees it.
-    const NAME: &'static str;
-    /// Description for the model.
-    const DESCRIPTION: &'static str;
-    /// Who may call it.
-    const ACCESS: Access;
-    /// Must not run in the same step as `ask_user`: the user's answer may change or cancel it.
-    const GATED: bool = false;
+/// Must the tool wait for the answer to an `ask_user` of the same step? Only commands: something
+/// planned together with a confirmation must not run before the answer is known.
+pub fn is_gated(name: &str) -> bool {
+    name == command::NAME
 }
 
-/// Everything a tool needs to run.
-pub struct Ctx<'a> {
-    pub sid: SessionId,
-    pub tx: &'a Sender<Bytes>,
-    /// The session (`None` inside skills: they are isolated and have no session tools).
-    pub session: Option<&'a Arc<Mutex<Session>>>,
-}
+/// Runs a direct tool by its name with the raw JSON arguments of the model.
+///
+/// Statuses and dialogs go to the client through `tx`; the returned text is the result for the model
+/// (a secret that a tool echoed is masked). Commands are recorded in `trace` for the memory step.
+/// Never fails: bad arguments and unknown names become text that lets the model fix the call.
+pub async fn run_tool(
+    tx: &Sender<Bytes>,
+    sid: SessionId,
+    name: &str,
+    args: &str,
+    trace: &Trace,
+) -> String {
+    let args = if args.trim().is_empty() { "{}" } else { args };
+    let user = UserState::get(sid.user_id);
 
-impl Ctx<'_> {
-    /// Shows a status line to the user.
-    pub async fn status(&self, text: impl Into<String>) {
-        self.tx.send(Event::Thinking(text.into()).into()).await.ok();
-    }
-}
-
-/// Result of a tool for the model.
-pub struct Reply {
-    /// Text for the model.
-    pub text: String,
-    /// The model has nothing more to do with it (it may answer the user right away).
-    pub silent: bool,
-}
-
-impl Reply {
-    /// The model has to react to this result.
-    pub fn new(text: impl Into<String>) -> Self {
-        Self {
-            text: text.into(),
-            silent: false,
-        }
-    }
-
-    /// The model needs no further round.
-    pub fn silent(text: impl Into<String>) -> Self {
-        Self {
-            text: text.into(),
-            silent: true,
-        }
-    }
-}
-
-macro_rules! builtin {
-    ($($tool:ident),* $(,)?) => {
-        /// A parsed call of a built-in tool.
-        pub enum Builtin {
-            $($tool($tool),)*
-            /// The model called a tool that does not exist (it must be told, not ignored).
-            Unknown(String),
-        }
-
-        impl Builtin {
-            /// Names of all built-in tools.
-            pub const NAMES: &'static [&'static str] = &[$(<$tool as Action>::NAME),*];
-
-            /// True if `name` is a built-in tool.
-            pub fn exists(name: &str) -> bool {
-                Self::NAMES.contains(&name)
+    let text = match name {
+        command::NAME => match parse_args::<CommandAction>(name, args) {
+            Ok(action) => {
+                let (kind, code) = (action.kind.as_str(), action.code.clone());
+                let text = handle_command(tx, action).await;
+                trace.command(kind, &code, &text, !command::succeeded(&text));
+                text
             }
-
-            /// Parses the arguments of a call. An unknown name is not an error here.
-            pub fn parse(call: &ToolCall) -> StdResult<Self, String> {
-                let name = call.func.name.as_str();
-                $(
-                    if name == <$tool as Action>::NAME {
-                        return call
-                            .parse_args::<$tool>()
-                            .map(Self::$tool)
-                            .map_err(|e| format!("Failed to parse {name}: {e}"));
-                    }
-                )*
-                Ok(Self::Unknown(name.to_owned()))
-            }
-
-            /// Who may call this tool.
-            pub fn access(&self) -> Access {
-                match self {
-                    $(Self::$tool(_) => <$tool as Action>::ACCESS,)*
-                    Self::Unknown(_) => Access::Main,
-                }
-            }
-
-            /// True if the tool must wait for the answer to an `ask_user` of the same step.
-            pub fn gated(&self) -> bool {
-                match self {
-                    $(Self::$tool(_) => <$tool as Action>::GATED,)*
-                    Self::Unknown(_) => false,
-                }
-            }
-
-            /// Runs the tool. Never fails: errors become text for the model.
-            pub async fn run(self, ctx: &Ctx<'_>) -> Reply {
-                let mut reply = match self {
-                    $(Self::$tool(action) => action.run(ctx).await,)*
-                    Self::Unknown(name) => Reply::new(format!(
-                        "Unknown tool `{name}`. Available tools: {}, {}.",
-                        UseSkill::NAME,
-                        Self::NAMES.join(", ")
-                    )),
-                };
-                // a tool could have echoed a secret: the model must never see it
-                reply.text = secrets::mask(&reply.text);
-                reply
-            }
-        }
-
-        /// Schemas of all built-in tools with their scopes (`use_skill` is added by [`schemas`]).
-        fn tool_schemas() -> Vec<(Access, Tool)> {
-            vec![$((
-                <$tool as Action>::ACCESS,
-                Tool::typed::<$tool>(<$tool as Action>::NAME, <$tool as Action>::DESCRIPTION),
-            ),)*]
-        }
+            Err(text) => text,
+        },
+        dialog::NAME => match parse_args::<AskUserAction>(name, args) {
+            Ok(action) => handle_ask_user(tx, user.clone(), action).await,
+            Err(text) => text,
+        },
+        history::NAME => match parse_args::<ReadHistoryAction>(name, args) {
+            Ok(action) => handle_read_history(tx, sid, action).await,
+            Err(text) => text,
+        },
+        search::NAME => match parse_args::<WebSearchAction>(name, args) {
+            Ok(action) => handle_web_search(tx, action).await,
+            Err(text) => text,
+        },
+        _ => format!(
+            "Unknown tool `{name}`. Available tools: {}.",
+            tools_list()
+                .iter()
+                .map(|t| t.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
     };
+
+    // a tool could have echoed a secret: the model must never see it
+    match user {
+        Some(user) => user.mask_secrets(&text),
+        None => text,
+    }
 }
 
-builtin! {
-    ReadHistory,
-    RememberFact,
-    SearchFact,
-    ApplyNotes,
-    AskUser,
-    RunScript,
-    WebSearch,
-}
+/// Parses the arguments of a tool call; an error is the text for the model.
+fn parse_args<T: serde::de::DeserializeOwned>(name: &str, args: &str) -> StdResult<T, String> {
+    let value = serde_json::from_str::<JsonValue>(args).map_err(|e| {
+        format!(
+            "Tool error: the arguments are not valid JSON ({e}). Call the tool again with valid JSON arguments."
+        )
+    })?;
 
-/// Schemas of all tools of the orchestrator (built-ins and `use_skill`) with their scopes.
-pub fn schemas() -> Vec<(Access, Tool)> {
-    let mut all = tool_schemas();
-    all.push((
-        UseSkill::ACCESS,
-        Tool::typed::<UseSkill>(UseSkill::NAME, UseSkill::DESCRIPTION),
-    ));
-    all
+    serde_json::from_value(value).map_err(|e| {
+        format!("Tool error: {e}. Check the arguments of `{name}` and call it again.")
+    })
 }

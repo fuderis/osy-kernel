@@ -1,5 +1,18 @@
 //! Users management module.
 
+pub mod fact;
+pub use fact::{UserFact, embedding_text};
+
+pub mod filter;
+pub use filter::MapFilter;
+
+pub mod note;
+
+pub use note::{SessionNote, SessionNotes};
+
+pub mod secret;
+pub use secret::SecretEntry;
+
 pub mod session;
 pub use session::Session;
 
@@ -14,11 +27,19 @@ use cistern::{
     context::{ScoredRecord, SearchOptions},
     gen_id,
 };
-use osy_share::{
-    SessionId, SessionMetadata, SessionNotes, UserFact, UserMetadata, USER_PROMPT_MAX_CHARS,
-    embedding_text,
-};
+use osy_share::{SessionId, SessionMetadata, USER_PROMPT_MAX_CHARS, UserMetadata};
 use tokio::sync::OnceCell;
+
+/// Lazily initialized user slot (a slot is created atomically, the state is built once).
+type UserSlot = Arc<OnceCell<Arc<UserState>>>;
+
+/// Key of the custom prompt in the `global` table.
+const USER_PROMPT_KEY: &str = "user_prompt";
+/// User RAG facts table name.
+const FACTS_TABLE_NAME: &str = "facts";
+
+/// Active users map {uid => slot}.
+static USERS: SharedMap<u64, UserSlot> = SharedMap::new();
 
 /// Result of saving a fact.
 pub enum SaveFact {
@@ -30,14 +51,6 @@ pub enum SaveFact {
     Similar(Vec<UserFact>),
 }
 
-/// Lazily initialized user slot (a slot is created atomically, the state is built once).
-type UserSlot = Arc<OnceCell<Arc<UserState>>>;
-
-/// Active users map {uid => slot}.
-static USERS: SharedMap<u64, UserSlot> = SharedMap::new();
-
-const FACTS_TABLE_NAME: &str = "facts";
-
 /// User state.
 ///
 /// Shared as `Arc<UserState>` without any outer lock: all fields are either immutable
@@ -45,16 +58,16 @@ const FACTS_TABLE_NAME: &str = "facts";
 pub struct UserState {
     /// Unique user identifier.
     pub id: u64,
-    /// Key-Value database for user metadata, global notes and the custom prompt.
+    /// Key-Value database for user metadata and the custom prompt.
     pub kv_db: Arc<Storage>,
     /// Vector database for user facts.
     pub rag_db: Arc<Context>,
     /// Active user sessions.
     sessions: DashMap<SessionId, session::SharedSession>,
+    /// Active temporary secrets for tool calls (handle -> entry).
+    secrets: DashMap<String, SecretEntry>,
     /// Serializes read-modify-write cycles of the user metadata.
     meta_lock: Mutex<()>,
-    /// Serializes read-modify-write cycles of the globally pinned notes.
-    notes_lock: Mutex<()>,
     /// Serializes initialization of user sessions.
     init_lock: Mutex<()>,
 }
@@ -94,8 +107,8 @@ impl UserState {
             kv_db,
             rag_db,
             sessions: DashMap::new(),
+            secrets: DashMap::new(),
             meta_lock: Mutex::new(()),
-            notes_lock: Mutex::new(()),
             init_lock: Mutex::new(()),
         })
     }
@@ -228,38 +241,63 @@ impl UserState {
     }
 }
 
-/// Key of the globally pinned notes in the `global` table.
-const GLOBAL_NOTES_KEY: &str = "pinned_notes";
-/// Key of the custom prompt in the `global` table.
-const USER_PROMPT_KEY: &str = "user_prompt";
+impl UserState {
+    /// Stores a temporary secret for this user and returns its placeholder.
+    pub fn store_secret(&self, value: impl Into<String>) -> String {
+        // the tail of a UUIDv7 is random (the head is a timestamp)
+        let id = Id::new().to_short_string();
+        let handle = id[id.len().saturating_sub(12)..].to_owned();
+        let ph = secret::placeholder(&handle);
+
+        self.secrets.insert(
+            handle,
+            secret::SecretEntry {
+                value: value.into(),
+                created: std::time::Instant::now(),
+            },
+        );
+        secret::purge(&self.secrets);
+
+        ph
+    }
+
+    /// Replaces secret placeholders in `text` with this user's real values.
+    pub fn resolve_secret(&self, text: &str) -> String {
+        if !text.contains(secret::PREFIX) {
+            return text.to_owned();
+        }
+
+        let mut out = text.to_owned();
+        for item in self.secrets.iter() {
+            out = out.replace(&secret::placeholder(item.key()), &item.value().value);
+        }
+        out
+    }
+
+    /// Replaces secret placeholders in all string values of a JSON document (tool arguments).
+    pub fn resolve_secret_json(&self, value: &mut JsonValue) {
+        match value {
+            JsonValue::String(s) if s.contains(secret::PREFIX) => *s = self.resolve_secret(s),
+            JsonValue::Array(items) => items.iter_mut().for_each(|v| self.resolve_secret_json(v)),
+            JsonValue::Object(map) => map.values_mut().for_each(|v| self.resolve_secret_json(v)),
+            _ => {}
+        }
+    }
+
+    /// Replaces known secret values in `text` with their placeholders (tool results for the model).
+    pub fn mask_secrets(&self, text: &str) -> String {
+        let mut out = text.to_owned();
+        for item in self.secrets.iter() {
+            let val = &item.value().value;
+            if val.len() >= secret::MIN_MASK_LEN {
+                out = out.replace(val, &secret::placeholder(item.key()));
+            }
+        }
+        out
+    }
+}
 
 impl UserState {
-    /// Loads the globally pinned notes (empty if there are none).
-    pub async fn load_global_notes(&self) -> Result<SessionNotes> {
-        let table = self.kv_db.open_table("global").await?;
-        Ok(table
-            .read::<_, SessionNotes>(GLOBAL_NOTES_KEY)
-            .await?
-            .unwrap_or_default())
-    }
-
-    /// Changes the globally pinned notes atomically (read-modify-write under the notes lock).
-    pub async fn update_global_notes<R>(
-        &self,
-        f: impl FnOnce(&mut SessionNotes) -> R,
-    ) -> Result<R> {
-        let _guard = self.notes_lock.lock().await;
-
-        let mut notes = self.load_global_notes().await?;
-        let res = f(&mut notes);
-
-        let table = self.kv_db.open_table("global").await?;
-        table.write(GLOBAL_NOTES_KEY, notes).await?;
-        table.flush().await?;
-
-        Ok(res)
-    }
-
     /// Loads the user's custom prompt (empty string = none).
     pub async fn load_prompt(&self) -> Result<String> {
         let table = self.kv_db.open_table("global").await?;
@@ -309,7 +347,8 @@ impl UserState {
         let tags = utils::clean_tags(tags);
 
         let embedding =
-            utils::generate_embedding(&embedding_text(&text, &tags), Search::Document).await?;
+            utils::generate_embedding(&fact::embedding_text(&text, &tags), Search::Document)
+                .await?;
 
         // look for near-duplicates
         let table = self.rag_db.open_table(FACTS_TABLE_NAME).await?;

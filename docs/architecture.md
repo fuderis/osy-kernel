@@ -1,83 +1,93 @@
-# Osy Kernel architecture
+# Architecture
 
 ## Idea
 
-Osy is an **orchestrating kernel**, not "yet another agent framework". The user talks to one AI (the orchestrator).
-All real work is done by **agents**: separate processes with small atomic tools.
-The orchestrator sees only a short final text, not raw JSON and tool logs.
+Many tools make a model unreliable: given ten ways to read a file, it picks one at random. Osy removes the choice.
+The orchestrator has five small tools; everything else is a **skill**, an agent with its own prompt and its own tools.
 
-The project optimizes two things:
+| Tool | Purpose |
+|---|---|
+| `use_skill` | Hands a task to a skill. The skill's tools never enter the orchestrator's context. |
+| `run_command` | Runs `shell` or `python` on the user's machine. Fallback when no skill fits. |
+| `ask_user` | Dialog with the user: confirm, input, select, secret. |
+| `read_history` | Original messages of one past turn (the dialog map holds only short lines). |
+| `web_search` | Stub: returns 0 results until a search backend is connected. The schema is final. |
 
-1. **Token economy.** Heavy context does not accumulate: tool traces are not stored, history is replaced by a "dialog map"
-   and the model's own notes, user knowledge is pulled through RAG, calculations go to `python3` through `run_script`, and direct calls
-   (`osy skill.tool {...}`) use no LLM at all. A single skill result is shown to the user as is, without a rewriting round.
-2. **Agent ergonomics.** An agent is one binary and one `enum` with the `Skill` derive macro.
-   Transport, tool schemas, lifecycle and dialogs are handled by the kernel ([agent-guide.md](agent-guide.md)).
+Routing: **skills first**; no fitting skill → `run_command`; "use the shell" → `run_command`.
+
+The **kernel owns** execution, memory and context. A skill receives only a task text and returns a short result.
+
+Two goals: few tokens (no tool traces in history, no skill schemas in the orchestrator, no work for plain chat)
+and few errors (one way to do each thing).
 
 ## Topology
 
-A star: all agents talk only to the kernel, never to each other.
+Star: agents talk only to the kernel, never to each other.
 
 ```mermaid
 flowchart LR
-    CLI["osy CLI / chat<br/>(TUI, rigging)"] -- "HTTP + SSE<br/>127.0.0.1:7878" --> K
+    CLI["osy CLI<br/>(TUI)"] -- "HTTP + SSE<br/>127.0.0.1:7878" --> K
     subgraph K["Kernel (osy serve)"]
-        direction TB
         H["handlers"] --> Q["handle_query<br/>(orchestrator)"]
-        Q --> S["handle_skill<br/>(skill loop)"]
-        Q --> M["Memory: facts · notes · history · custom prompt"]
-        MG["Manager (agent processes)"]
+        Q --> S["run_skill<br/>(skill loop)"]
+        Q --> T["run_command · ask_user<br/>read_history · web_search"]
+        Q -. "after a turn with skills" .-> R["memory step"]
+        M["Manager<br/>(agent processes)"]
     end
-    S -- "UDS / SSE" --> A1["osy-system"]
-    S -- "UDS / SSE" --> A2["osy-forge"]
-    S -- "UDS / SSE" --> A3["osy-home"]
-    Q -. "completions / embeddings" .-> LLM[("LLM provider")]
-    S -. "completions" .-> LLM
+    S -- "Unix socket / SSE" --> A["osy-* agents"]
+    Q -.-> LLM[("LLM provider")]
+    S -.-> LLM
 ```
 
-- CLI ↔ kernel: **TCP on localhost** (`Client::tcp()`), the response is an SSE stream of `Event`.
-- Kernel ↔ agents: **Unix Domain Socket** `$cache/osy-{name}/socket.sock`.
+- CLI ↔ kernel: TCP on localhost; the answer is an SSE stream of `Event`.
+- Scripts run **in the CLI process**, never on the server.
+- Kernel ↔ agents: Unix socket `$cache/osy-{name}/socket.sock`.
+- Unix only (Linux, macOS).
 
 ## Repository layout
 
 | Path | Role |
 |---|---|
-| `src/` | The `osy` kernel binary (CLI + the `serve` server) |
-| `crates/share` | DTOs and protocol: `Event`, `Dialog`, `Skill`, `AgentMeta`, queries, `SessionId`, `UserFact`, `SessionNotes`, `PromptData`, the `SkillExt` trait |
-| `crates/skill` | proc-macro `#[derive(Skill)]`: generates `skills_list()`, `tools_list()`, `tool_call()` |
-| `crates/agent` | Agent template (`osy agent new`), embedded into the binary via `include_dir!` |
+| `src/` | Library `osy` (`lib.rs`) and the binary (`main.rs`: command table, server routes) |
+| `crates/share` | Protocol and DTOs: `Event`, `Dialog`, `Skill`, `AgentMeta`, queries, `SessionId`, `Id` |
+| `crates/skill` | `#[derive(Skill)]` for agents |
+| `crates/event` | `event!` macro: send events and dialogs from handlers |
+| `crates/agent` | Agent template, embedded into the binary (`osy agent new`) |
+| `tests/` | Integration tests (`cargo test`); `src/` has no inline tests |
+| `agents/` | Agents built from source (git-ignored, created by `make prepare`) |
 
-External ecosystem crates (not in the repository): `rigging` (TUI/CLI), `anylm` (LLM and embeddings client),
-`cistern` (Sled + LanceDB), `pearce` (Axum, UDS, SSE, callbacks), `atoman` (state, config, logger), `macron` (macros).
+Ecosystem crates (external): `rigging` (TUI/CLI), `anylm` (LLM and embeddings client), `cistern` (Sled + LanceDB),
+`pearce` (Axum, Unix sockets, SSE, callbacks), `atoman` (state, config, logger), `macron` (macros).
 
 ### Kernel modules (`src/`)
 
 | Module | Contents |
 |---|---|
-| `main.rs` | CLI command table and server routes |
-| `handlers/query.rs` | **The orchestrator loop** (`handle_query`) |
-| `handlers/skills.rs` | **The skill loop** (`handle_skill`) and the direct skill query endpoint |
-| `handlers/tools.rs` | Calling one agent tool over IPC, agent auto-recovery, dialog relay, secret substitution |
-| `handlers/sessions.rs`, `users.rs` | Sessions (rename, clear, **compact**, clone), notes and pins, facts, the custom prompt |
-| `tools/` | Built-in tools, one file per tool, registered in `tools/mod.rs` (`builtin!` list: parsing, schemas, scopes, dispatch): `use_skill`, `remember_fact`, `search_fact`, `read_history`, `apply_notes`, `ask_user`, `run_script`, `web_search` (prototype: always 0 results) |
-| `user/mod.rs` | `UserState`: Sled (metadata, **global pinned notes, custom prompt**) and LanceDB (facts), saving and searching facts |
-| `user/session.rs` | `Session`: pairs history, `clear` / **`compact`**, **notes and pins**, dialog map (cached), **automatic label**, cloning |
-| `manager/` | Starting, checking and restarting agents, building the skill list and tool lists, the agent tool-schema cache |
-| `commands/` | CLI command implementations (`chat`, `do`, `server`, `agent`, `trace`, `status`, `facts eval`) |
-| `utils/` | Embeddings, fact query building, backoff, error classification, token accounting, script runner (sudo, timeout), **script safety guard** (`guard.rs`), secrets vault, TUI widgets, event rendering |
+| `handlers/` | `query.rs`: orchestrator loop. `skills.rs`: skill loop. `tools.rs`: one agent call over IPC. `sessions.rs`, `users.rs`: sessions, notes, rules, facts, prompt. `health.rs` |
+| `tools/` | Orchestrator tools: `skill.rs`, `command.rs`, `dialog.rs`, `history.rs`, `search.rs`; `tools_list()` |
+| `memory/` | Memory step: `trace.rs` (what a turn did), `record.rs` (the model call that writes facts and notes) |
+| `guard/` | Script classifier: `shell.rs`, `python.rs`, `mod.rs` (`assess`, `Risk`) |
+| `config/` | `mod.rs`: `config.toml` and default prompts. `guard.rs`: `GuardRules` and the built-in defaults |
+| `user/` | `UserState`, `Session` (history, notes, rules, dialog map), `note.rs`, `fact.rs`, `filter.rs`, `secret.rs` |
+| `chat/` | CLI side: `input.rs` (slash commands), `response.rs` (event stream, dialogs), `script.rs` (execution, sudo) |
+| `manager/` | Agent processes, skill list for the prompt, cached tool schemas |
+| `commands/` | CLI commands: chat, server, agent, status, trace, `facts eval`, direct tool call |
+| `utils/` | Embeddings, token accounting, context pruning (`compact.rs`), prompts, redaction, TUI widgets |
 
 ## Storage
 
 ```
+$config$/config.toml        settings
+$config$/guard.toml         script guard rules
 $share$/users/{uid}/
-├── userdata/            Sled: user_metadata, pinned_notes (global pins), user_prompt
-├── context/             LanceDB: table facts (vector + UserFact)
-└── sessions/{sid}/      Sled: metadata, message(0..N) User→Assistant pairs, notes
+├── userdata/               Sled: user metadata, custom prompt
+├── context/                LanceDB: facts (vector + text)
+└── sessions/{sid}/         Sled: metadata, message pairs, notes, rules, map filter
 ```
 
-- `uid = 0` is an **ephemeral** user: the session is erased from disk on `finish`.
-- History keeps only pairs *(original user message, final answer)*. Tool calls and intermediate messages are not stored.
-- `UserState` and `Session` live in memory while there are active sessions (`evict_if_idle`).
+- `uid = 0` is ephemeral: its session is erased on `finish`.
+- History stores only pairs *(user message, final answer)*; tool calls are not stored.
+- Notes and rules belong to one session.
 
 ## Kernel HTTP API
 
@@ -85,77 +95,57 @@ $share$/users/{uid}/
 |---|---|
 | Health | `GET /ping`, `/status`, `/refresh`, `/options` |
 | Users | `POST /users/{uid}/sessions`; `facts/{list,set,remove,clear,search,probe,reindex}`; `prompt/{get,set}` |
-| Sessions | `POST /sessions/{sid}/{metadata,init,finish,rename,clear,compact,remove,clone}`; `notes/{list,pin,unpin,remove,clear}` |
-| Queries | `POST /sessions/{sid}/query` (orchestrator), `/sessions/{sid}/skills/{skill}/query` (one skill), `/skills/{skill}/call/{tool}` (direct tool) |
-| Callback | `/callback/{id}`: answers to `Dialog` |
+| Sessions | `POST /sessions/{sid}/{metadata,init,finish,rename,clear,compact,remove,clone}`; `notes/{list,pin,unpin,remove,clear}`; `rules/{get,set}` |
+| Queries | `POST /sessions/{sid}/query` (orchestrator); `/sessions/{sid}/skills/{skill}/query` (one skill); `/sessions/{sid}/skills/{skill}/call/{tool}` (direct tool call) |
+| Callback | `/callback/{id}`: answers to a `Dialog` |
 
 ## Event protocol
 
-The stream from kernel to client is SSE with JSON `Event`:
+SSE stream of JSON `Event`:
 
 | Event | Purpose |
 |---|---|
-| `Thinking(String)` | Execution status |
+| `Thinking(String)` | Status line for the user |
 | `Answer(String)` | Answer tokens |
-| `Error(String)` | An error (not necessarily fatal) |
-| `Dialog(Dialog)` | An interactive request to the user |
-| `Usage { prompt_tokens, completion_tokens, estimated }` | Token usage of the finished query, counted locally with the `anylm` tokenizer (right before `Finish`; `estimated = true` means not reported by the provider) |
+| `Error(String)` | Error (not always fatal) |
+| `Dialog(Dialog)` | Question to the user: `Script`, `Confirm`, `Input` (line, multiline, secret), `Select` |
+| `Usage { .. }` | Tokens of the finished query, right before `Finish` (the memory step is not counted) |
 | `Finish` | End of stream |
 
-`Dialog`: `Script`, `Confirm`, `Input` (single line, multiline or `secret`), `Select`. Details, sudo and the model-facing
-`ask_user` tool: [dialogs.md](dialogs.md). `Dialog::Script` is executed **on the CLI side** and returns a `CommandResult`;
-the CLI classifies the script and asks unless it is provably read-only (`needs_confirm = true`, the default); see [scripts.md](scripts.md).
-
-## Agent contract
-
-```
-osy-<n> metadata    → JSON AgentMeta (name, description, version, skills{name→Skill}, sock_path)
-osy-<n> serve       → HTTP on UDS:
-    GET  /ping, /refresh
-    POST /skills/list
-    POST /skills/{skill}/tools            → Vec<Tool> (JSON schemas)
-    POST /skills/{skill}/call/{tool}      → SSE Event (Answer / Thinking / Dialog / Error / Finish)
-```
-
-The agent template is a single `enum` with `Skill` and one handler per tool ([agent-guide.md](agent-guide.md)).
-The macro generates the skill system prompt ("Your domain responsibility: …"), tool schemas from `#[derive(Schema)]` structs and
-the `tool_call` dispatcher. `Skill` carries `name`, `description`, `prompt` and `facts` (`#[skill(facts = true)]`).
-
-### Agent lifecycle (`manager/`)
-
-1. `Manager::init` scans the kernel directory (`$/`) for `osy-*` binaries.
-2. For each: `osy-x metadata` → `AgentMeta`; start `osy-x serve`; wait for `/ping` over UDS (50 tries, 100 ms each).
-3. An agent is bound to the kernel: `PR_SET_PDEATHSIG=SIGKILL` on Linux, exit on stdin close on macOS.
-4. `Manager::gen_doc` builds the skill list for the orchestrator system prompt.
-5. `osy refresh` → `Manager::update`: dead agents and agents with a newer binary (mtime) are restarted, the rest get `/refresh`
-   (re-read config). Liveness is checked with an IPC `/ping`, not a raw Unix socket. The tool-schema cache is cleared.
+A dialog carries an `id`. The sender registers a callback and waits until the client posts the answer to `/callback/{id}`.
 
 ## What each participant sees
 
-| | Orchestrator | Skill (agent LLM loop) |
+| | Orchestrator | Skill |
 |---|---|---|
-| Chat history | last pair + dialog map | none |
-| Custom prompt, global pins, session notes, facts (auto-RAG) | yes | no |
+| History | last pair + dialog map | none |
+| `/prompt`, `/rules`, notes, facts | yes | no |
 | Skill list | yes | no |
-| Tools | `use_skill`, `remember_fact`, `search_fact`, `read_history`, `apply_notes`, `ask_user`, `run_script`, `web_search` | `ask_user` + the agent's tools (+ `remember_fact`, `search_fact` only with `facts = true`). Who may use a built-in tool is declared by its `Access` |
-| Input | the user's message | only the `query` written by the orchestrator |
+| Tools | the five above | only the tools of its own agent |
+| Input | the user's message | the task text written by the orchestrator |
 
-Agents "have no access to the user context". Precisely: they do not see the **dialog history** or the notes; a skill declared
-with `facts = true` can reach long-term facts through `search_fact` and `remember_fact`.
+## Agent lifecycle (`manager/`)
+
+1. `Manager::init` scans the directory of the `osy` binary for `osy-*` executables.
+2. For each: `osy-x metadata` → `AgentMeta`; start `osy-x serve`; wait for `/ping` (50 tries, 100 ms).
+3. The agent dies with the kernel: `PR_SET_PDEATHSIG` on Linux, exit on stdin close on macOS.
+4. `osy refresh`: dead agents and agents with a newer binary restart, the rest get `/refresh`; the schema cache is cleared.
 
 ## Configuration (`$config$/config.toml`)
 
 | Section | Keys (defaults) |
 |---|---|
 | `server` | `port = 7878` |
-| `execution` | `max_retries = 3` (consecutive), `max_total_errors = 6`, `max_iterations = 5` (orchestrator), `skill_max_iterations = 8`, `max_identical_calls = 3`, `max_tokens_per_turn = 0` (local token count, 0 = unlimited), `sudo_cache_secs = 300`, `preserve_pairs = 1`, `script_confirm = "auto"` (`"always"` also confirms read-only scripts), `script_timeout_secs = 120` |
-| `command` | **additions** to the built-in lists of the script guard: `extra_safe`, `extra_dangerous`, `extra_patterns`, `extra_secrets` (all empty by default, see [scripts.md](scripts.md)) |
-| `llm` | prompts (`system`, `assist`, `skill`, `control`, `label`), temperatures (`assist`, `skill`, `label`), `fallback_model` (empty = none), providers `completions` and `embeddings` |
-| `context` | `fact_similarity = 0.3` (cosine), `fact_margin = 0.12`, `hybrid_search = true`, `dedup_similarity = 0.92`, `search_limit = 8`, `facts_max_chars = 800`, `dialog_map_turns = 30`, `dialog_map_chars = 160` |
+| `execution` | `max_iterations = 5`, `skill_max_iterations = 8`, `max_retries = 3`, `max_total_errors = 6`, `max_identical_calls = 3`, `max_tokens_per_turn = 0` (unlimited), `preserve_pairs = 1`, `script_confirm = "auto"` (`"always"`), `script_timeout_secs = 1500`, `sudo_cache_secs = 300` |
+| `memory` | `enabled = true`, `after_commands = false`, `max_facts = 3`, `max_notes = 4`, `action_chars = 400` |
+| `context` | `fact_similarity = 0.3`, `fact_margin = 0.12`, `hybrid_search = true`, `dedup_similarity = 0.92`, `search_limit = 8`, `facts_max_chars = 800`, `dialog_map_turns = 20`, `dialog_map_chars = 140`, `map_filter_every = 5` (0 = off), `keep_rounds = 1`, `masked_result_chars = 240`, `masked_arg_chars = 160` |
+| `llm` | prompts (`system`, `assist`, `skill`, `control`, `label`, `filter`, `memory`), temperatures, `fallback_model` (empty = none), providers `completions` and `embeddings` |
+| `aliases` | `name = { skill, tool, payload }`: short names for `osy <alias>` |
+| `theme` | terminal colors |
 
-Default models: `qwen/qwen3-coder-next` (completions) and `perplexity/pplx-embed-v1-0.6b` (embeddings) via the OpenAI-compatible `routerai.ru`.
+Defaults: `qwen/qwen3-coder-next` (completions) and `perplexity/pplx-embed-v1-0.6b` (embeddings) through the
+OpenAI-compatible `routerai.ru`, key from `ROUTERAI_API_KEY`.
 
-> The config is read from disk and the default prompts are written to `config.toml` on first start. A prompt that was changed in
-> code (`assist`, `skill`, `control`; v0.29 added the Notes, `ask_user` and `finalize` rules, v0.30 the active use of notes and `python3`) is applied only after the old
-> value is removed from your `config.toml` (or the whole file). New numeric options are picked up automatically (`#[serde(default)]`);
-> obsolete keys (`translate_*`, `normalize_*`, `compress_*`, `summary_*`, `[runtime]`, the old `[command]` lists) are ignored.
+Default prompts are written to `config.toml` on first start. A prompt changed in code applies only after the old value
+is removed from your `config.toml`. New numeric options are picked up automatically; unknown keys are ignored.
+Script guard rules are a separate file, see [script-guard.md](script-guard.md).

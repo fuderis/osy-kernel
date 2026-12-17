@@ -1,4 +1,7 @@
+//! Kernel API: `/ping`, `/status`, `/refresh`, `/options`.
+
 use crate::{Manager, prelude::*};
+
 use osy_share::StatusData;
 
 /// API: Handles server ping.
@@ -17,7 +20,7 @@ pub async fn handle_status() -> Response {
 /// API: Refreshes server config & agents list.
 #[log()]
 pub async fn handle_refresh() -> Response {
-    // update settings
+    // update config
     if let Err(e) = Config::update().await {
         return Response::error().text(e.to_string());
     }

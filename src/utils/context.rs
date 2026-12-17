@@ -1,3 +1,5 @@
+//! Embeddings for facts and search queries.
+
 use crate::prelude::*;
 
 use anylm::embeddings::{Embeddings, Search};

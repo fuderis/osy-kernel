@@ -1,88 +1,109 @@
 # Writing agents
 
-An agent is a separate binary `osy-<name>` with one `enum` and one handler per tool. Transport, schemas, the process lifecycle,
-dialogs and self-healing are the kernel's job.
+An agent is a separate binary `osy-<name>` with one `enum` and one handler per tool.
+Transport, schemas, process lifecycle, dialogs and self-healing belong to the kernel.
 
 ```bash
-osy agent new weather "Weather agent"   # scaffolds agents/weather from crates/agent
-make install-agent name=weather
+osy agent new weather "Weather agent"   # creates ./weather from the template, runs git init
+mv weather agents/                      # agents/ is git-ignored (make prepare creates it)
+make install-agent weather
 ```
 
-## Anatomy
+## Contract
+
+```
+osy-<n> metadata    → Prints AgentMeta (name, description, version, skills, sock_path) as JSON
+osy-<n> serve       → HTTP on the Unix socket:
+    GET  /ping, /refresh
+    POST /skills/list
+    POST /skills/{skill}/tools          → Tool schemas
+    POST /skills/{skill}/call/{tool}    → SSE Event stream
+```
+
+The template (`crates/agent`) already implements all of it; you write skills.
+
+## Skill enum
 
 ```rust
 #[derive(Skill, Clone, Copy, Debug, Display, Serialize, Deserialize, Eq, PartialEq, Hash)]
 #[serde(rename_all = "snake_case")]
 #[display(rename_all = "snake_case")]
 pub enum SkillKind {
-    /// Weather and forecasts.                       // <- description the orchestrator sees
-    #[skill(prompt = "Prefer metric units.")]        // <- optional rules for the skill's own LLM
+    /// Weather and forecasts.                      // description the orchestrator sees
+    #[skill(prompt = "Prefer metric units.")]       // optional rules for the skill's own model
     #[tool(name = "now", description = "Weather for a city.")]
     #[tool(name = "forecast", description = "Forecast for N days.")]
     Weather,
 }
 ```
 
-* A variant maps to the module `weather` (snake_case of the variant) and a tool `x_y` maps to `XYAction` (a `Deserialize + Schema`
-  struct, its doc comments become the argument descriptions) and `handle_x_y(tx, ToolQuery<XYAction>)`.
-  `no_action` in `#[tool(..)]` means no arguments: `handle_x(tx)`.
-* `#[skill(facts = true)]` gives the skill's LLM the long-term memory tools (`remember_fact`, `search_fact`).
-  They are **off by default**: their schemas cost tokens on every step.
-* The skill's LLM always gets `ask_user` plus your tools (`run_script` and `web_search` are not given to skills; there is no calculator: compute in your own code).
+- Variant `Weather` → module `weather`. Tool `x_y` → struct `XYAction` (`Deserialize + Schema`; its doc comments become argument descriptions)
+  and `handle_x_y(tx, ToolQuery<XYAction>)`.
+- `#[tool(.., no_action)]`: no arguments. `#[tool(.., action = Type)]`: custom action type.
+- The skill's model gets **only your tools**. No `run_command`, `ask_user`, notes or history; there is no calculator, compute in your code.
+- `#[skill(prompt)]` is appended to the kernel's skill prompt. Put domain rules there (units, limits, "never touch /etc"), not persona.
 
-## Handler contract
+## Handler
 
 ```rust
+#[derive(Deserialize, Schema)]
+pub struct NowAction {
+    /// City name.
+    pub city: String,
+}
+
+#[log()]
 pub async fn handle_now(tx: Sender<Bytes>, query: ToolQuery<NowAction>) -> Result<()> {
-    let ToolQuery { current_path, payload } = query;
-    tx.send(Event::Answer("...".into()).into()).await?;   // the result the model reads
+    let ToolQuery { current_path, payload, .. } = query;
+    event!(Thinking("Fetching {}...", payload.city))?;
+    event!(Answer("Sunny, 21 °C"))?;
     Ok(())
 }
 ```
 
+`event!` sends through the `tx` in scope.
+
 | You send | Who sees it |
 |---|---|
-| `Event::Answer(text)` | Accumulated into the **tool result** (the model reads it; a direct CLI call prints it) |
-| `Event::Thinking(text)` | A status line for the user only |
-| `Event::Dialog(..)` / `Dialog::*` helpers | The user, who answers; you get the value back |
-| `Err(..)` or `Event::Error(..)` | Becomes `Tool error: …` in the result: the model fixes the call or reports the failure |
+| `Answer(text)` | Added to the **tool result** (several are concatenated); a direct CLI call prints it |
+| `Thinking(text)` | Status line for the user only |
+| `Dialog::…` with a timeout | The user answers, you get the value back |
+| `Err(..)` / `Error(..)` | Becomes `Tool error: …`: the model fixes the call or reports failure |
 
-Return an error text that helps the model to correct the call (which argument is wrong and why).
-Keep answers short: the orchestrator sees only the final text, never raw logs.
+Write error texts that say which argument is wrong and why. Keep answers short: the orchestrator sees only the final text.
 
-## Examples (all in the template, `crates/agent/src/skills/test.rs`)
-
-**Status stream** (`progress`): `Event::Thinking` lines while working, then one `Answer`.
-
-**Confirmation before a risky action** (`confirm_demo`):
+## Dialogs
 
 ```rust
-let answer = Dialog::confirm(&tx, "Delete 12 files?", None, Duration::from_secs(60)).await?;
+// confirmation (timeout in seconds or Duration)
+let answer = event!(Dialog::confirm("Delete 12 files?", None), 60)?;
 if !matches!(answer, Some(Confirm::Yes) | Some(Confirm::Always)) {
-    tx.send(Event::Answer("Cancelled by the user.".into()).into()).await?;
+    event!(Answer("Cancelled by the user."))?;
     return Ok(());
 }
-let res = Dialog::confirmed_script(&tx, "rm -f ./tmp/*.log", false, Duration::from_secs(30)).await?;
+
+// script on the user's machine: no second question
+let res = event!(Dialog::silent_script(Shell, "rm -f ./tmp/*.log"), 30)?;
+
+// secret input (hidden, never logged)
+let key = event!(Dialog::secret("API key", None), 60, String)?;
 ```
 
-* `Dialog::script` / `sudo_script` show the script and ask by themselves; `confirmed_script` does not (use it after your own question).
-* `use_sudo = true` runs the whole script as root; the CLI asks for the password, it never reaches you ([dialogs.md](dialogs.md)).
-* Ask for input with `Dialog::input(&tx, "API key", InputOptions { secret: true, ..Default::default() }, timeout)`.
-  Never log what the user typed into a secret field.
+- `Dialog::script` asks by itself (the CLI shows the script and classifies it); `silent_script` does not: use it after your own question.
+- A script with `sudo` runs as root; the CLI asks for the password, it never reaches you ([script-guard.md](script-guard.md#sudo)).
+- Dialog results: `Option<CommandResult>`, `Option<Confirm>`, `Option<String>`, `Option<Option<usize>>` (select); `None` means timeout.
 
-**Working directory** (`where`): `query.current_path` is where the user started the CLI. Resolve relative paths against it,
-never against the agent's own working directory.
+## Working directory
 
-**Own skill prompt**: `#[skill(prompt = "...")]` is appended to the generic skill prompt of the kernel. State domain rules there
-(units, safety limits, "never touch /etc"), not persona.
+`query.current_path` is where the user started the CLI. Resolve relative paths against it, never against the agent's own directory.
 
 ## Rules of thumb
 
-* One atomic action per tool; let the model combine them.
-* A tool must be idempotent or confirm first: the kernel may repeat a call after an agent crash (one retry).
-* Tool arguments named `password`, `token`, `api_key`, `secret`… are hidden in logs and status lines by the kernel.
-* The kernel refuses to run the same tool call with identical arguments more than 3 times per skill run.
+- One atomic action per tool; let the model combine them.
+- Be idempotent or confirm first: the kernel may repeat a call once after an agent crash.
+- Arguments named `password`, `token`, `api_key`, `secret` are hidden in logs and status lines.
+- The same call with identical arguments runs at most 3 times per skill run (`max_identical_calls`).
+- Agents live behind a Unix socket (`$cache/osy-{name}/socket.sock`): Linux and macOS only.
 
-## Platform notes
-
-Agents live behind a Unix socket (`$cache/osy-{name}/socket.sock`). Linux and macOS are supported; Windows is not.
+Working examples: `crates/agent/src/skills/test.rs` (`hello`, `progress`, `confirm`, `where`).
+Build agents against the current `osy-share`; rebuild them after kernel protocol changes.

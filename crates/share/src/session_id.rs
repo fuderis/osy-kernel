@@ -1,3 +1,6 @@
+//! `SessionId` (`{user_id}-{timestamp}-{salt}`): a printable and parseable session identifier
+//! with a SHA-512/256 hash.
+
 use chrono::{DateTime, TimeZone, Utc};
 use macron::{Display, Error};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};

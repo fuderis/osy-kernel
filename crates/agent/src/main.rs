@@ -13,6 +13,12 @@
 // You should have received a copy of the GNU General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
+//! Entry point of the agent template.
+//!
+//! * `metadata`: prints the `AgentMeta` as JSON and exits (the kernel reads it before starting the agent);
+//! * `serve`: runs the HTTP server on the agent's Unix socket: `/ping`, `/refresh`, `/skills/list`,
+//!   `/skills/{skill}/tools` and `/skills/{skill}/call/{tool}`.
+
 pub mod config;
 pub mod error;
 pub mod prelude;

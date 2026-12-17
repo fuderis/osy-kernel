@@ -21,6 +21,7 @@ edition = "2024"
 
 [dependencies]
 osy-share.workspace = true
+osy-event.workspace = true
 osy-skill.workspace = true
 
 tokio.workspace = true
@@ -33,5 +34,3 @@ anylm.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 chrono.workspace = true
-regex.workspace = true
-rand.workspace = true

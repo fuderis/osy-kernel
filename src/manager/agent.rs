@@ -1,3 +1,6 @@
+//! `Agent`: one agent process: start (`metadata`, then `serve`, wait for `/ping`), health check,
+//! restart and stop.
+
 use super::{MANAGER, Manager};
 use crate::prelude::*;
 
@@ -73,6 +76,8 @@ impl Agent {
         // process binding to the kernel server
         #[cfg(target_os = "linux")]
         {
+            // SAFETY: `libc::prctl` does not dereference pointers or touch Rust memory, and the
+            // closure captures no state, so this call cannot cause undefined behavior.
             unsafe {
                 cmd.pre_exec(|| {
                     if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) == -1 {
@@ -82,9 +87,6 @@ impl Agent {
                 });
             }
         }
-        #[cfg(windows)]
-        let child = cmd.spawn_group()?;
-        #[cfg(not(windows))]
         let child = cmd.spawn()?;
 
         // ping server until it wakes up (50 tries = 5 sec)

@@ -1,30 +1,35 @@
-use super::{Access, Action, Ctx, Reply};
+//! `read_history`: the full original text of one turn from the dialog map.
+//!
+//! Only the orchestrator has this tool.
+
 use crate::{prelude::*, user::Session};
 
 use anylm::Schema;
+use osy_share::SessionId;
+
+/// Name of the tool as the model sees it.
+pub const NAME: &str = "read_history";
+/// Description of the tool as the model sees it.
+pub const DESCRIPTION: &str = "Reads the full original message pair of a past turn: when the dialog map lacks the exact wording or parameters.";
 
 #[derive(Deserialize, Schema)]
-pub struct ReadHistory {
-    /// Turn pair index (0-based `User -> Assistant` pair index from the dialog map).
+pub struct ReadHistoryAction {
+    /// Turn index from the dialog map.
     pub index: usize,
 }
 
-impl Action for ReadHistory {
-    const NAME: &'static str = "read_history";
-    const DESCRIPTION: &'static str = "Reads the full original User -> Assistant message pair by turn index \
-        from the session history. Use this when the dialog map is not detailed enough \
-        and you need exact wording, parameters, or full context of a specific turn.";
-    const ACCESS: Access = Access::Main;
-}
+/// `read_history`: reads a specific original `(User, Assistant)` pair by index from the session history.
+pub async fn handle_read_history(
+    tx: &Sender<Bytes>,
+    sid: SessionId,
+    action: ReadHistoryAction,
+) -> String {
+    let index = action.index;
+    event!(Thinking("Reading history turn #{index}")).ok();
 
-impl ReadHistory {
-    /// Reads a specific original `(User, Assistant)` pair by index from the session history.
-    pub async fn run(self, ctx: &Ctx<'_>) -> Reply {
-        ctx.status(format!("Reading history turn #{}", self.index)).await;
-        match read(ctx.sid, self.index).await {
-            Ok(text) => Reply::new(text),
-            Err(e) => Reply::new(format!("Failed to read history: {e}")),
-        }
+    match read(sid, index).await {
+        Ok(text) => text,
+        Err(e) => format!("Failed to read history: {e}"),
     }
 }
 
@@ -35,10 +40,10 @@ async fn read(sid: SessionId, index: usize) -> Result<String> {
 
     let pair = {
         let session_guard = session_arc.lock().await;
-        if index >= session_guard.metadata.message_count {
+        if index >= session_guard.metadata.pairs_count {
             return Ok(format!(
                 "Turn index {index} is out of range (total pairs: {}).",
-                session_guard.metadata.message_count
+                session_guard.metadata.pairs_count
             ));
         }
 

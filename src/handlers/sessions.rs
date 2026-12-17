@@ -1,8 +1,9 @@
+//! Kernel API for sessions: metadata, init and finish, rename, clear, compact, remove, clone,
+//! session notes and session rules.
+
 use crate::{prelude::*, user::Session};
 
-use osy_share::{
-    ClearQuery, CompactQuery, NoteQuery, RenameQuery, ScopeQuery, SessionId, SessionInfo,
-};
+use osy_share::{CompactQuery, NoteQuery, PromptData, RenameQuery, SessionId, SessionInfo};
 
 /// Returns the active session or early-returns an error response.
 macro_rules! session {
@@ -112,17 +113,12 @@ pub async fn handle_session_rename(
     }
 }
 
-/// API: Clears the session message history (`full`: the session notes too).
+/// API: Clears the session message history and the session notes.
 #[log(sid = %sid)]
-pub async fn handle_session_clear(
-    Paths(sid): Paths<SessionId>,
-    query: Json<ClearQuery>,
-) -> Response {
-    let ClearQuery { full } = query.0;
-
+pub async fn handle_session_clear(Paths(sid): Paths<SessionId>) -> Response {
     if let Some(session_shared) = Session::get(&sid) {
         info!("Waiting for session lock...");
-        let res = session_shared.lock().await.clear(full).await;
+        let res = session_shared.lock().await.clear().await;
 
         if let Err(e) = res {
             error!("Failed to clear session {sid}: {e}");
@@ -135,19 +131,19 @@ pub async fn handle_session_clear(
     Response::ok()
 }
 
-/// API: Deletes old messages: only the last `keep` pairs stay (`full`: the session notes are deleted too).
+/// API: Deletes old messages and the session notes: only the last `keep` pairs stay.
 #[log(sid = %sid)]
 pub async fn handle_session_compact(
     Paths(sid): Paths<SessionId>,
     query: Json<CompactQuery>,
 ) -> Response {
-    let CompactQuery { keep, full } = query.0;
+    let CompactQuery { keep } = query.0;
     let keep = keep.unwrap_or(Config::get().execution.preserve_pairs);
 
     let session_shared = session!(sid);
 
     info!("Waiting for session lock...");
-    let res = session_shared.lock().await.compact(keep, full).await;
+    let res = session_shared.lock().await.compact(keep).await;
 
     match res {
         Ok(result) => Response::ok().json(&result),
@@ -202,20 +198,20 @@ pub async fn handle_session_clone(Paths(sid): Paths<SessionId>) -> Response {
     }
 }
 
-// --- SESSION NOTES HANDLERS (the model's notebook, visible and editable by the user) ---
+// --- SESSION NOTES HANDLERS (the state of the session, visible and editable by the user) ---
 
-/// API: Lists the notes: this session's and the globally pinned ones.
+/// API: Lists the notes of the session.
 #[log(sid = %sid)]
 pub async fn handle_session_notes_list(Paths(sid): Paths<SessionId>) -> Response {
     let session_shared = session!(sid);
 
     let notes_res = {
         let session = session_shared.lock().await;
-        session.notes_view().await
+        session.load_notes().await
     };
 
     match notes_res {
-        Ok(view) => Response::ok().json(&view),
+        Ok(notes) => Response::ok().json(&notes.items),
         Err(e) => {
             error!("Failed to list notes for session {sid}: {e}");
             Response::error().text(e.to_string())
@@ -223,18 +219,18 @@ pub async fn handle_session_notes_list(Paths(sid): Paths<SessionId>) -> Response
     }
 }
 
-/// API: Removes one note by ID (`global`: from the global notebook). The user may remove pinned notes.
+/// API: Removes one note by ID. The user may remove pinned notes.
 #[log(sid = %sid)]
 pub async fn handle_session_notes_remove(
     Paths(sid): Paths<SessionId>,
     query: Json<NoteQuery>,
 ) -> Response {
-    let NoteQuery { id, global } = query.0;
+    let NoteQuery { id } = query.0;
     let session_shared = session!(sid);
 
     let remove_res = {
         let session = session_shared.lock().await;
-        session.remove_note(id, global).await
+        session.remove_note(id).await
     };
 
     match remove_res {
@@ -247,58 +243,32 @@ pub async fn handle_session_notes_remove(
     }
 }
 
-/// API: Pins a note: the model cannot drop it (`global`: moves it to the notebook of all sessions).
+/// API: Pins a note: the memory step cannot drop it.
 #[log(sid = %sid)]
 pub async fn handle_session_notes_pin(
     Paths(sid): Paths<SessionId>,
     query: Json<NoteQuery>,
 ) -> Response {
-    let NoteQuery { id, global } = query.0;
-    let session_shared = session!(sid);
-
-    let res = {
-        let session = session_shared.lock().await;
-        session.pin_note(id, global).await
-    };
-
-    match res {
-        Ok(msg) => Response::ok().text(msg),
-        Err(e) => Response::error().text(e.to_string()),
-    }
+    set_note_pin(sid, query.0.id, true).await
 }
 
-/// API: Unpins a note (`global`: the global note becomes an ordinary note of this session).
+/// API: Unpins a note.
 #[log(sid = %sid)]
 pub async fn handle_session_notes_unpin(
     Paths(sid): Paths<SessionId>,
     query: Json<NoteQuery>,
 ) -> Response {
-    let NoteQuery { id, global } = query.0;
-    let session_shared = session!(sid);
-
-    let res = {
-        let session = session_shared.lock().await;
-        session.unpin_note(id, global).await
-    };
-
-    match res {
-        Ok(msg) => Response::ok().text(msg),
-        Err(e) => Response::error().text(e.to_string()),
-    }
+    set_note_pin(sid, query.0.id, false).await
 }
 
-/// API: Removes all notes of one notebook (the session's by default, `global`: the global one).
+/// API: Removes all notes of the session.
 #[log(sid = %sid)]
-pub async fn handle_session_notes_clear(
-    Paths(sid): Paths<SessionId>,
-    query: Json<ScopeQuery>,
-) -> Response {
-    let ScopeQuery { global } = query.0;
+pub async fn handle_session_notes_clear(Paths(sid): Paths<SessionId>) -> Response {
     let session_shared = session!(sid);
 
     let clear_res = {
         let session = session_shared.lock().await;
-        session.clear_notes(global).await
+        session.clear_notes().await
     };
 
     match clear_res {
@@ -307,5 +277,67 @@ pub async fn handle_session_notes_clear(
             error!("Failed to clear notes for session {sid}: {e}");
             Response::error().text(e.to_string())
         }
+    }
+}
+
+// --- SESSION RULES HANDLERS (`/rules`: an extra prompt that works inside one session) ---
+
+/// API: Returns the rules of the session (empty text = none).
+#[log(sid = %sid)]
+pub async fn handle_session_rules_get(Paths(sid): Paths<SessionId>) -> Response {
+    let session_shared = session!(sid);
+
+    let res = {
+        let session = session_shared.lock().await;
+        session.load_rules().await
+    };
+
+    match res {
+        Ok(text) => Response::ok().json(&PromptData { text }),
+        Err(e) => {
+            error!("Failed to load rules for session {sid}: {e}");
+            Response::error().text(e.to_string())
+        }
+    }
+}
+
+/// API: Saves the rules of the session (empty text removes them). They are added to every request.
+#[log(sid = %sid)]
+pub async fn handle_session_rules_set(
+    Paths(sid): Paths<SessionId>,
+    query: Json<PromptData>,
+) -> Response {
+    let PromptData { text } = query.0;
+    let session_shared = session!(sid);
+
+    let res = {
+        let session = session_shared.lock().await;
+        session.save_rules(&text).await
+    };
+
+    match res {
+        Ok(_) if text.trim().is_empty() => Response::ok().text("Session rules removed"),
+        Ok(_) => Response::ok().text("Session rules saved"),
+        Err(e) => {
+            error!("Failed to save rules for session {sid}: {e}");
+            Response::error().text(e.to_string())
+        }
+    }
+}
+
+/// Pins or unpins a note and builds the response.
+async fn set_note_pin(sid: SessionId, id: u16, pinned: bool) -> Response {
+    let session_shared = session!(sid);
+
+    let res = {
+        let session = session_shared.lock().await;
+        session.pin_note(id, pinned).await
+    };
+
+    match res {
+        Ok(true) if pinned => Response::ok().text(format!("Note `{id}` pinned: it cannot be dropped automatically.")),
+        Ok(true) => Response::ok().text(format!("Note `{id}` unpinned.")),
+        Ok(false) => Response::error().text(format!("Note `{id}` not found")),
+        Err(e) => Response::error().text(e.to_string()),
     }
 }

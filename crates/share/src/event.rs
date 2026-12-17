@@ -1,4 +1,10 @@
-use crate::{CommandResult, Id};
+//! The protocol between the kernel (or an agent) and the client.
+//!
+//! * [`Event`]: items of the SSE stream (`Thinking`, `Answer`, `Error`, `Dialog`, `Usage`, `Finish`);
+//! * [`Dialog`]: an interactive request (`Script`, `Confirm`, `Input`, `Select`) with builders and
+//!   `dispatch`, which registers a callback and waits for the client's answer.
+
+use crate::{Id, ScriptLang};
 
 use atoman::Result;
 use pearce::{Bytes, Callback};
@@ -7,17 +13,13 @@ use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
-fn default_true() -> bool {
-    true
-}
-
 /// Interactive request sent from the kernel (or an agent) to the user's client.
 ///
 /// Every dialog carries an `id`: the sender registers a `Callback` for it and waits until
 /// the client posts the answer to `/callback/{id}`.
 #[derive(Debug, Clone, Serialize, Deserialize, Eq, PartialEq)]
 pub enum Dialog {
-    /// A script that is executed on the client machine (bash, or cmd on Windows).
+    /// A script that is executed on the client machine (bash or Python 3).
     Script {
         id: String,
         code: String,
@@ -25,9 +27,12 @@ pub enum Dialog {
         /// provably read-only run silently (`execution.script_confirm = "auto"`), everything else
         /// and every dangerous script is shown to the user first. `false`: the sender has already
         /// obtained an explicit confirmation, the client runs the script without asking.
-        /// The model's own `run_script` always sends `true`.
+        /// The model's own `run_command` always sends `true`.
         #[serde(default = "default_true")]
         needs_confirm: bool,
+        /// Language of `code` (bash by default; older senders do not know the field).
+        #[serde(default)]
+        lang: ScriptLang,
     },
     /// A yes/no question.
     Confirm {
@@ -101,76 +106,49 @@ impl Dialog {
         Ok(output)
     }
 
-    /// Sends a script for execution in the CLI (the client asks the user unless the script is
-    /// provably read-only).
-    pub async fn script(
-        tx: &mpsc::Sender<Bytes>,
-        code: impl Into<String>,
-        timeout: Duration,
-    ) -> Result<Option<CommandResult>> {
-        Self::run_script(tx, code, true, timeout).await
-    }
-
-    /// Sends a script that the user has ALREADY explicitly confirmed (for example with
-    /// [`Dialog::confirm`]): the CLI will not ask a second time.
-    pub async fn confirmed_script(
-        tx: &mpsc::Sender<Bytes>,
-        code: impl Into<String>,
-        timeout: Duration,
-    ) -> Result<Option<CommandResult>> {
-        Self::run_script(tx, code, false, timeout).await
-    }
-
-    /// Sends a script for execution in the CLI (with `CommandResult` waiting).
-    pub async fn run_script(
-        tx: &mpsc::Sender<Bytes>,
-        code: impl Into<String>,
-        needs_confirm: bool,
-        timeout: Duration,
-    ) -> Result<Option<CommandResult>> {
-        let id = Id::new().to_string();
-        let dialog = Self::Script {
-            id,
+    /// Builds a code execution dialog in the given language.
+    /// Expected response type on `dispatch`: `Option<CommandResult>`.
+    pub fn script(lang: ScriptLang, code: impl Into<String>) -> Self {
+        Self::Script {
+            id: Id::new().to_string(),
             code: code.into(),
-            needs_confirm,
-        };
-
-        dialog.dispatch(tx, timeout).await
+            needs_confirm: true,
+            lang,
+        }
     }
 
-    /// Sends confirmation request [y/n].
-    pub async fn confirm(
-        tx: &mpsc::Sender<Bytes>,
-        prompt: impl Into<String>,
-        default: Option<Confirm>,
-        timeout: Duration,
-    ) -> Result<Option<Confirm>> {
-        let id = Id::new().to_string();
-        let dialog = Self::Confirm {
-            id,
+    /// Builds a code execution dialog in the given language (without confirmation).
+    /// Expected response type on `dispatch`: `Option<CommandResult>`.
+    pub fn silent_script(lang: ScriptLang, code: impl Into<String>) -> Self {
+        Self::Script {
+            id: Id::new().to_string(),
+            code: code.into(),
+            needs_confirm: false,
+            lang,
+        }
+    }
+
+    /// Builds a confirmation dialog [y/n].
+    /// Expected response type on `dispatch`: `Option<Confirm>`.
+    pub fn confirm(prompt: impl Into<String>, default: Option<Confirm>) -> Self {
+        Self::Confirm {
+            id: Id::new().to_string(),
             prompt: prompt.into(),
             default,
-        };
-
-        dialog.dispatch(tx, timeout).await
+        }
     }
 
-    /// Sends a text input request (single line, multiline or secret).
-    pub async fn input(
-        tx: &mpsc::Sender<Bytes>,
-        prompt: impl Into<String>,
-        options: InputOptions,
-        timeout: Duration,
-    ) -> Result<Option<String>> {
-        let id = Id::new().to_string();
+    /// Builds a text input dialog (single line, multiline or secret).
+    /// Expected response type on `dispatch`: `Option<String>`.
+    pub fn input(prompt: impl Into<String>, options: InputOptions) -> Self {
         let InputOptions {
             placeholder,
             default,
             multiline,
             secret,
         } = options;
-        let dialog = Self::Input {
-            id,
+        Self::Input {
+            id: Id::new().to_string(),
             prompt: prompt.into(),
             placeholder,
             // a secret is never pre-filled
@@ -178,74 +156,59 @@ impl Dialog {
             // hidden input is always a single line
             multiline: multiline && !secret,
             secret,
-        };
-
-        dialog.dispatch(tx, timeout).await
+        }
     }
 
-    /// Sends input prompt.
-    pub async fn prompt(
-        tx: &mpsc::Sender<Bytes>,
+    /// Builds a single-line input prompt dialog.
+    /// Expected response type on `dispatch`: `Option<String>`.
+    pub fn prompt(
         prompt: impl Into<String>,
         placeholder: Option<String>,
         default: Option<String>,
-        timeout: Duration,
-    ) -> Result<Option<String>> {
+    ) -> Self {
         let options = InputOptions {
             placeholder,
             default,
             ..Default::default()
         };
-        Self::input(tx, prompt, options, timeout).await
+        Self::input(prompt, options)
     }
 
-    /// Sends multiline input prompt.
-    pub async fn multiline_prompt(
-        tx: &mpsc::Sender<Bytes>,
+    /// Builds a multiline input prompt dialog.
+    /// Expected response type on `dispatch`: `Option<String>`.
+    pub fn multiline_prompt(
         prompt: impl Into<String>,
         placeholder: Option<String>,
         default: Option<String>,
-        timeout: Duration,
-    ) -> Result<Option<String>> {
+    ) -> Self {
         let options = InputOptions {
             placeholder,
             default,
             multiline: true,
             ..Default::default()
         };
-        Self::input(tx, prompt, options, timeout).await
+        Self::input(prompt, options)
     }
 
-    /// Sends secret input prompt (passwords, tokens, etc.).
-    pub async fn secret(
-        tx: &mpsc::Sender<Bytes>,
-        prompt: impl Into<String>,
-        placeholder: Option<String>,
-        timeout: Duration,
-    ) -> Result<Option<String>> {
+    /// Builds a secret input prompt dialog (passwords, tokens, etc.).
+    /// Expected response type on `dispatch`: `Option<String>`.
+    pub fn secret(prompt: impl Into<String>, placeholder: Option<String>) -> Self {
         let options = InputOptions {
             placeholder,
             secret: true,
             ..Default::default()
         };
-        Self::input(tx, prompt, options, timeout).await
+        Self::input(prompt, options)
     }
 
-    /// Sends drop‑down menu for selecting from a list.
-    pub async fn select(
-        tx: &mpsc::Sender<Bytes>,
-        prompt: impl Into<String>,
-        items: Vec<String>,
-        timeout: Duration,
-    ) -> Result<Option<Option<usize>>> {
-        let id = Id::new().to_string();
-        let dialog = Self::Select {
-            id,
+    /// Builds a selection list dialog.
+    /// Expected response type on `dispatch`: `Option<Option<usize>>`.
+    pub fn select(prompt: impl Into<String>, items: Vec<String>) -> Self {
+        Self::Select {
+            id: Id::new().to_string(),
             prompt: prompt.into(),
             items,
-        };
-
-        dialog.dispatch(tx, timeout).await
+        }
     }
 }
 
@@ -292,4 +255,8 @@ impl From<Event> for Bytes {
     fn from(event: Event) -> Self {
         String::from(event).into()
     }
+}
+
+fn default_true() -> bool {
+    true
 }

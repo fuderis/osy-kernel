@@ -4,105 +4,76 @@
 
 <h1 align="center">Osy Kernel</h1>
 <p align="center">
-  <strong>A lean AI orchestrator: one conversation, many isolated agents, minimum tokens.</strong><br>
-  <code>rust</code> • <code>process-isolated agents</code> • <code>token-efficient</code>
+  <strong>A small AI assistant kernel for everyday tasks: few tools, few tokens, predictable behaviour.</strong><br>
+  <code>rust</code> • <code>token-efficient</code> • <code>process-isolated agents</code>
 </p>
 
 <img src="https://raw.githubusercontent.com/fuderis/osy-kernel/main/assets/cover.png" alt="Cover" width="100%" />
 
-**Osy** is a kernel for AI-powered toolkits. You talk to a single orchestrator; the actual work is done by
-**agents**: separate processes that expose small, atomic tools. The orchestrator sees only short final results,
-never raw JSON or tool logs, so context stays small and cost stays predictable.
+You chat with one assistant in the terminal. It keeps its context small and does the work through **skills**
+(separate agent processes), asking you where it matters.
 
-Two goals drive every design decision:
+> ⚠️ **Experimental.** Protocols and internals change often. LanceDB and Sled run inside the kernel process.
+> Unix only (Linux, macOS).
 
-* **Save tokens.** No tool traces in history, a compact dialog map instead of full transcripts, facts retrieved on demand,
-  calculations in `python3` through `run_script`, and direct CLI calls that use no LLM at all.
-* **Keep agents simple.** An agent is one binary and one `enum`. Transport, tool schemas, process lifecycle,
-  dialogs and self-healing are the kernel's job.
+## Idea
 
-> ⚠️ **Experimental.** IPC contracts and internals change quickly. LanceDB and Sled run inside the kernel process and may use noticeable RAM and I/O.
+A model with many tools picks the wrong one. Osy gives the orchestrator five tools and moves everything else into skills.
 
----
+| Tool | Purpose |
+|---|---|
+| `use_skill` | Hand a task to a skill (own prompt, own tools; its schemas never enter the orchestrator's context). |
+| `run_command` | Runs `shell` or `python` on your machine, checked by the script guard. |
+| `ask_user` | Confirm, input, select, secret. |
+| `read_history` | Original text of one past turn. |
+| `web_search` | Stub until a search backend is connected. |
 
-## How it works
+Skills first; no fitting skill → `run_command`. The kernel owns execution, memory and context; a skill gets only the task text.
 
 <img src="https://raw.githubusercontent.com/fuderis/osy-kernel/main/assets/scheme.png" alt="Scheme" width="100%" />
 
-* **Star topology.** Agents talk only to the kernel, never to each other, so there are no agent-to-agent loops.
-* **Three ways to run**, from cheapest to richest:
-  `osy skill.tool key=value` (no LLM) → `osy do skill "task"` (one isolated skill) → `osy chat` (full orchestrator).
-* **Isolated skills.** A skill gets only the task text written by the orchestrator: no chat history. Its output returns as a short result.
-* **Bounded loops.** Retries and iterations are capped; when automatic recovery runs out, the user decides via a dialog.
-* **Interactive dialogs.** Agents and the model itself (`ask_user`) can ask the user to confirm, type, pick, enter a secret, or run a script
-  (optionally as root) on the client machine. Secrets entered this way never reach the model. See [docs/dialogs.md](docs/dialogs.md).
+## Where tokens are saved
 
-### Memory
+* Skill schemas stay out of the orchestrator's context; a test caps the fixed part (tool schemas ≤ 1000 tokens, assist prompt ≤ 330).
+* History is the last pair only; a one-line-per-turn **dialog map** replaces transcripts.
+* Finished tool rounds are pruned to short stubs.
+* One skill answer is returned as is, without an extra model call.
+* Memory is written by one small background call, and only after a turn that used skills. Plain chat costs one call.
+* `osy <skill>.<tool> key=value` calls a tool with **no** model at all.
 
-| Layer | Written by | Scope | In context |
-|---|---|---|---|
-| **Facts** | model or user | user, across sessions | hybrid search: meaning (cosine) + exact words |
-| **Notes** | model (user pins) | session | always, ≤ 24 short lines: decisions, the user's session rules, active tasks (`/notes`) |
-| **Pins** | user | session or global (`-g`) | always; the model cannot drop a pinned note, a global pin applies to every session |
-| **Custom prompt** | user | user | always, edited with `/prompt`, read from the database on every request |
-| **Dialog map** | kernel | session | always, one truncated line per turn; `/compact` deletes old turns for good |
-| **History** | kernel | session | last exchange + `read_history` on demand |
+## Other properties
 
-Sessions get a short label automatically after the second request (`/rename` overrides it).
-
-### Self-healing
-
-Process crashes are repaired (agent restarted, request retried). Errors of tools and skills become tool results, so the model
-fixes the call itself and finished tasks are never re-run. Transport errors are retried with a pause within limits; the last step
-runs without tools to report honestly. Only if no plan can be obtained at all, the user is asked whether to retry.
-Details and known gaps: [docs/self-healing.md](docs/self-healing.md).
-
----
+* **Star topology.** Agents talk only to the kernel, over Unix sockets.
+* **Script guard.** Provably read-only shell and pure Python run silently; everything else asks, dangerous commands ask with a warning.
+  Rules: `~/.config/osy/guard.toml`.
+* **Memory.** Facts (RAG, hybrid search), per-session notes and rules, custom prompt. The model has no memory tools.
+* **Bounded loops.** Retries and iterations are capped; process crashes are repaired; errors become tool results the model can fix.
 
 ## Quickstart
 
-**Requirements:** Rust (2024 edition), `jq` (used by `make build`), Linux / macOS / BSD.
-Windows is not supported: agents live behind Unix sockets.
+Requirements: Rust (2024 edition), `jq`, Linux or macOS.
 
 ```bash
-git clone https://github.com/fuderis/osy-kernel.git osy && cd osy
+git clone https://github.com/fuderis/osy-kernel.git && cd osy-kernel
 make install-all
-export ROUTERAI_API_KEY=...        # default provider; change it in `osy config`
+export ROUTERAI_API_KEY=...      # default provider; change it with `osy config`
 ```
 
 ```bash
-osy chat                      # interactive chat with the orchestrator
-osy do <skill> "your task"   # run one skill with a text task
-osy test.hello name=Bob       # call a tool directly, no LLM
-osy status                    # check the kernel and agents
+osy chat                  # full assistant
+osy chat -s <skill>       # one isolated skill
+osy test.hello name=Bob   # call a tool directly (<skill>.<tool>), no LLM
+osy status                # kernel and agents
 ```
 
-Inside the chat:
-
-| Command | Purpose |
-|---|---|
-| `/notes list \| pin <id> [-g] \| unpin <id> \| remove <id> \| clear` | The model's notes; `pin` protects a note from the model, `-g`/`--global` pins it for all sessions |
-| `/compact [n] [-f]` | Delete old messages, keep the last `n` pairs (default `preserve_pairs`); `-f`/`--full` also deletes the session notes |
-| `/clear [-f]` | Clear the history; `-f`/`--full` also deletes the session notes |
-| `/prompt` | Edit your custom prompt (`show`, `set <text>`, `clear`) |
-| `/facts`, `/rename`, `/clone`, `/new`, `/remove`, `/help`, `/exit` | Facts, session management |
-
-Calculations and complex actions run as `python3` scripts through `run_script` (the CLI asks before running anything that is not provably read-only);
-the script guard's lists are short tables in `src/utils/guard.rs`, you only add to them in `config.toml` (`[command] extra_safe = [...]`, see [docs/scripts.md](docs/scripts.md)).
-
-| Command | Purpose |
-|---|---|
-| `chat` | Interactive AI chat |
-| `do` / `{skill} {payload..}` | Run a skill or tool |
-| `agent list` / `agent new` | List agents / scaffold a new one |
-| `server start\|stop\|restart\|status` | Kernel server control |
-| `facts eval <cases.jsonl>` | Measure fact retrieval quality (recall, MRR, noise) |
-| `status`, `refresh`, `config`, `trace` | Health, reload, edit config, live logs |
+Chat commands: `/notes`, `/rules`, `/prompt`, `/facts`, `/remember`, `/compact [n]`, `/clear`, `/rename`, `/clone`, `/new`, `/remove`, `/help`, `/exit`.
+Other commands: `agent list|new`, `server start|stop|restart|status`, `refresh`, `config`, `trace`, `facts eval <cases.jsonl>`.
 
 ## Writing an agent
 
 ```bash
-osy agent new weather "Weather agent"
+cd osy-kernel && osy agent new weather "Weather agent"
+make install-agent weather
 ```
 
 ```rust
@@ -116,44 +87,52 @@ pub enum SkillKind {
 }
 ```
 
-The macro generates the skill prompt, tool schemas and dispatch. You implement the handler and stream `Event`s back
-(see [docs/agent-guide.md](docs/agent-guide.md): confirmations, status streams, `current_path`, skill prompts).
+The macro generates the skill list, tool schemas and dispatch; you write `handle_now`. See [docs/agent-guide.md](docs/agent-guide.md).
 
-## Official Agents
+## Official agents
 
-* **[osy-media](https://github.com/fuderis/osy-media.git)**: Local media library management.
-* **[osy-forge](https://github.com/fuderis/osy-forge.git)**: Development tools and project management.
-* **[osy-home](https://github.com/fuderis/osy-home.git)**: Arduino smart home management.
-* **[osy-infra](https://github.com/fuderis/osy-infra.git)**: Remote VPS infrastructure management.
+* [Osy Media](https://github.com/fuderis/osy-media.git): Local media library (video and audio).
+* [Osy Forge](https://github.com/fuderis/osy-forge.git): Development tools and project management.
+* [Osy Home](https://github.com/fuderis/osy-home.git): Arduino smart home controller.
+* [Osy Infra](https://github.com/fuderis/osy-infra.git): Remote VPS infrastructure management.
 
-## Ecosystem Crates
+Built on: `rigging` (TUI), `anylm` (LLM client), `cistern` (Sled + LanceDB), `pearce` (Axum, Unix sockets, SSE), `atoman` (state, config, logs).
 
-* **rigging**: Terminal UI framework.
-* **anylm**: LLM and embeddings client.
-* **cistern**: Sled + LanceDB database.
-* **pearce**: Web framework (Axum, Unix sockets, SSE).
-* **atoman**: Global state, config, logging.
+## Docs
 
-## Documentation
+| Docs File | Description |
+|---|---|
+| [Architecture](docs/architecture.md) | Topology, modules, storage, API, config. |
+| [Request Flow](docs/request-flow.md) | Orchestrator, skill and tool loops, self-healing. |
+| [Memory Context](docs/memory-context.md) | Memory layers, token budget. |
+| [Script Guard](docs/script-guard.md) | Command safety, dialogs, secrets, sudo. |
+| [Agent Guide](docs/agent-guide.md) | Writing agents. |
 
-Architecture, request algorithms, dialogs, agent guide, self-healing, memory and improvement proposals: **[docs/](docs/README.md)**.
+Tests: `cargo test` (see [`tests/`](tests)).
 
 ## Roadmap
 
-* [x] Isolated agents over Unix sockets, parallel skill execution
-* [x] Long-term facts (RAG), dialog map, custom prompt
-* [x] Interactive dialogs; `python3` through `run_script` instead of an embedded JS runtime
-* [x] Tool errors returned to the model, no duplicate retries, loop guard
-* [x] Session notes (the model's own notebook), pins (session and global), `/compact`, automatic session labels
-* [x] `ask_user`: the model asks for confirmation, data, a choice or a secret; sudo scripts
-* [x] `run_script`: shell scripts on the user's machine; read-only ones run silently, changes and dangerous commands need a confirmation
-* [x] Fact retrieval without translation round trips; hybrid search (cosine + exact words)
-* [x] Estimated token accounting and per-turn budget (exact provider usage: pending)
-* [ ] Native web search (the `web_search` tool exists as a prototype: always 0 results)
+- [x] Isolated agents over Unix sockets, parallel skills
+- [x] Five-tool orchestrator, memory step, session notes and rules
+- [x] Script guard with one rules file, interactive dialogs
+- [x] Token economy: pruning, dialog map and filter, hybrid fact search
+- [ ] File agent (`osy-files`)
+- [ ] Native web search
 
-Contributions are welcome, especially in Rust systems code, IPC design and agent orchestration.
+## Support the project
+
+If Osy is useful to you, you can support its development with TON.
+The button opens a ready transfer in Tonkeeper; any TON wallet can also scan or copy the address.
+
+<p align="center">
+  <a href="https://app.tonkeeper.com/transfer/UQBq2GVLt_nu6bF8ku0RneWDr_B0AdrBMXVPcRrNmTU6mz65">
+    <img src="https://raw.githubusercontent.com/fuderis/osy-kernel/main/assets/donate.png" alt="Donate with TON" width="auto" />
+  </a>
+</p>
+
+<p align="center"><code>UQBq2GVLt_nu6bF8ku0RneWDr_B0AdrBMXVPcRrNmTU6mz65</code></p>
 
 ## License
 
-[GNU GPL v3.0](LICENSE.md). A commercial license is available for use in proprietary products.
+[GNU GPL v3.0](LICENSE.md). A commercial license is available for proprietary products.
 Contact: **Bulat Sharipov** ([@fuderis](https://github.com/fuderis) / `synapdrake@ya.ru`).

@@ -11,9 +11,9 @@
 //! "nothing relevant" query where any injected fact is noise. Queries go through the real search
 //! with the thresholds from `config.toml`, exactly as the auto-RAG does.
 
-use crate::prelude::*;
+use crate::{prelude::*, user::UserFact};
 
-use osy_share::{FactProbe, SearchQuery, UserFact};
+use osy_share::{FactProbe, SearchQuery};
 
 #[derive(Debug, Deserialize)]
 struct Case {
@@ -24,33 +24,34 @@ struct Case {
 
 /// Score of one query.
 #[derive(Debug, Default, PartialEq)]
-struct CaseScore {
+pub struct CaseScore {
     /// Share of expected substrings that were found (`None` for "nothing relevant" cases).
-    recall: Option<f64>,
+    pub recall: Option<f64>,
     /// Reciprocal rank of the first relevant fact (0 if none; `None` for "nothing relevant" cases).
-    reciprocal_rank: Option<f64>,
+    pub reciprocal_rank: Option<f64>,
     /// Number of injected facts.
-    injected: usize,
+    pub injected: usize,
     /// Something was injected that nobody expected.
-    noisy: bool,
+    pub noisy: bool,
 }
 
 /// Aggregated metrics.
 #[derive(Debug, Default, PartialEq)]
-struct Metrics {
-    cases: usize,
-    recall: f64,
-    mrr: f64,
-    avg_injected: f64,
-    noise_rate: f64,
+pub struct Metrics {
+    pub cases: usize,
+    pub recall: f64,
+    pub mrr: f64,
+    pub avg_injected: f64,
+    pub noise_rate: f64,
 }
 
 fn matches(fact: &str, expected: &str) -> bool {
-    fact.to_lowercase().contains(&expected.trim().to_lowercase())
+    fact.to_lowercase()
+        .contains(&expected.trim().to_lowercase())
 }
 
 /// Scores the facts that the search returned (in rank order) against the expectations.
-fn score_case(expect: &[String], facts: &[String]) -> CaseScore {
+pub fn score_case(expect: &[String], facts: &[String]) -> CaseScore {
     let injected = facts.len();
 
     if expect.is_empty() {
@@ -69,9 +70,7 @@ fn score_case(expect: &[String], facts: &[String]) -> CaseScore {
     let first_hit = facts
         .iter()
         .position(|f| expect.iter().any(|e| matches(f, e)));
-    let noisy = facts
-        .iter()
-        .any(|f| !expect.iter().any(|e| matches(f, e)));
+    let noisy = facts.iter().any(|f| !expect.iter().any(|e| matches(f, e)));
 
     CaseScore {
         recall: Some(found as f64 / expect.len() as f64),
@@ -81,7 +80,7 @@ fn score_case(expect: &[String], facts: &[String]) -> CaseScore {
     }
 }
 
-fn aggregate(scores: &[CaseScore]) -> Metrics {
+pub fn aggregate(scores: &[CaseScore]) -> Metrics {
     let n = scores.len().max(1) as f64;
     let mean = |values: Vec<f64>| {
         if values.is_empty() {
@@ -151,7 +150,10 @@ pub async fn handle_facts_eval(file: String, uid: u64, debug: bool) -> Result<()
             (None, false) => "ok",
             (None, true) => "NOISE",
         };
-        println!("[{verdict:>8}] {} (injected {})", case.query, score.injected);
+        println!(
+            "[{verdict:>8}] {} (injected {})",
+            case.query, score.injected
+        );
 
         if debug {
             // raw scores without thresholds: shows where to put `fact_similarity`
@@ -193,66 +195,4 @@ pub async fn handle_facts_eval(file: String, uid: u64, debug: bool) -> Result<()
     println!("Queries with noise:    {:.0}%", m.noise_rate * 100.0);
 
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn s(items: &[&str]) -> Vec<String> {
-        items.iter().map(|i| i.to_string()).collect()
-    }
-
-    #[test]
-    fn perfect_hit_has_full_recall_and_rank_one() {
-        let score = score_case(&s(&["rtx 4070"]), &s(&["User has an RTX 4070 card"]));
-        assert_eq!(score.recall, Some(1.0));
-        assert_eq!(score.reciprocal_rank, Some(1.0));
-        assert!(!score.noisy);
-    }
-
-    #[test]
-    fn late_hit_and_noise_are_measured() {
-        let score = score_case(
-            &s(&["neovim"]),
-            &s(&["User likes tea", "User edits code in Neovim"]),
-        );
-        assert_eq!(score.recall, Some(1.0));
-        assert_eq!(score.reciprocal_rank, Some(0.5));
-        assert!(score.noisy);
-        assert_eq!(score.injected, 2);
-    }
-
-    #[test]
-    fn miss_scores_zero() {
-        let score = score_case(&s(&["cat", "dog"]), &s(&["User has a cat"]));
-        assert_eq!(score.recall, Some(0.5));
-
-        let none = score_case(&s(&["cat"]), &[]);
-        assert_eq!(none.recall, Some(0.0));
-        assert_eq!(none.reciprocal_rank, Some(0.0));
-        assert!(!none.noisy);
-    }
-
-    #[test]
-    fn negative_cases_count_any_injection_as_noise() {
-        assert!(!score_case(&[], &[]).noisy);
-        let noisy = score_case(&[], &s(&["something"]));
-        assert!(noisy.noisy);
-        assert_eq!(noisy.recall, None);
-    }
-
-    #[test]
-    fn aggregates_only_positive_cases_for_recall() {
-        let scores = vec![
-            score_case(&s(&["a"]), &s(&["a fact"])),
-            score_case(&s(&["b"]), &[]),
-            score_case(&[], &s(&["junk"])),
-        ];
-        let m = aggregate(&scores);
-        assert_eq!(m.cases, 3);
-        assert!((m.recall - 0.5).abs() < 1e-9);
-        assert!((m.mrr - 0.5).abs() < 1e-9);
-        assert!((m.noise_rate - 1.0 / 3.0).abs() < 1e-9);
-    }
 }

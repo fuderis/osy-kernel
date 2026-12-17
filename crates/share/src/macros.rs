@@ -1,3 +1,6 @@
+//! Small macros for the kernel and agents: `macos_proc_protect!` (exit when the parent closes
+//! stdin, macOS), `has_sudo_priv!` and `ensure_sudo_priv!` (root check, Unix).
+
 #[macro_export]
 macro_rules! macos_proc_protect {
     () => {{
@@ -19,10 +22,8 @@ macro_rules! macos_proc_protect {
 #[macro_export]
 macro_rules! has_sudo_priv {
     () => {{
-        unsafe extern "C" {
-            fn geteuid() -> u32;
-        }
-        unsafe { geteuid() == 0 }
+        // SAFETY: `libc::geteuid` takes no arguments and touches no Rust memory or state.
+        unsafe { ::libc::geteuid() } == 0;
     }};
 }
 
