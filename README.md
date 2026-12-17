@@ -126,7 +126,7 @@ The button opens a ready transfer in Tonkeeper; any TON wallet can also scan or 
 
 <p align="center">
   <a href="https://app.tonkeeper.com/transfer/UQBq2GVLt_nu6bF8ku0RneWDr_B0AdrBMXVPcRrNmTU6mz65">
-    <img src="https://raw.githubusercontent.com/fuderis/osy-kernel/main/assets/donate.png" alt="Donate with TON" width="auto" />
+    <img src="https://raw.githubusercontent.com/fuderis/osy-kernel/main/assets/donate.png" alt="Donate with TON" width="280" />
   </a>
 </p>
 
